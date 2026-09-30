@@ -1,0 +1,41 @@
+menu "Drone Bridge"
+
+config DRONE_WIFI_AP_SSID
+    string "Provisioning AP SSID"
+    default "DroneControl-S3"
+
+config DRONE_WIFI_AP_PASSWORD
+    string "Provisioning AP password"
+    default "DroneCam1234"
+
+config DRONE_CONTROL_PORT
+    int "App control UDP port"
+    default 14560
+    range 1024 65535
+
+config DRONE_DISCOVERY_PORT
+    int "App discovery UDP port"
+    default 14559
+    range 1024 65535
+
+config DRONE_TELEMETRY_PORT
+    int "App MAVLink telemetry UDP port"
+    default 14550
+    range 1024 65535
+
+config DRONE_FC_UART_NUM
+    int "Flight controller UART number"
+    default 1
+    range 0 2
+
+config DRONE_FC_UART_BAUD
+    int "Flight controller MAVLink baud rate"
+    default 921600
+
+config DRONE_ENABLE_REAL_EMERGENCY_STOP
+    bool "Allow real emergency motor stop"
+    default n
+    help
+        Keep disabled until SITL and propeller-off tests have passed.
+
+endmenu

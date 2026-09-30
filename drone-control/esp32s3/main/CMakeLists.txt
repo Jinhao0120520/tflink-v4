@@ -1,0 +1,27 @@
+idf_component_register(
+    SRCS
+        "main.c"
+        "app_tasks.c"
+        "tcp_bridge.c"
+        "app_protocol.c"
+        "mavlink_bridge.c"
+        "fc_uart.c"
+        "config_store.c"
+        "config_service.c"
+        "camera_service.c"
+        "wifi_service.c"
+        "flight_safety.c"
+    INCLUDE_DIRS "include" "../components/mavlink"
+    REQUIRES
+        esp_driver_uart
+        esp_event
+        esp_http_server
+        esp_psram
+        esp_netif
+        esp_timer
+        esp_wifi
+        esp32-camera
+        json
+        lwip
+        nvs_flash
+)

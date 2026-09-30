@@ -1,0 +1,4 @@
+﻿實機診斷：httpd_accept_conn error 23 / ENFILE。
+Socket 上限由 10 改為 32；camera HTTP 3 clients、config HTTP 2 clients。
+TCP 斷線原因日誌補齊。修正版建置及安裝工具 dry-run、10 項模擬測試通過。
+未燒錄本修正版，需更新 S3 後確認連線與飛控遙測。APK 未變更。

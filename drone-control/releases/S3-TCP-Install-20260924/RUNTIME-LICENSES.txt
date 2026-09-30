@@ -1,0 +1,2 @@
+Bundled unmodified Python and esptool dependencies. Licenses are retained in runtime/LICENSE.txt and runtime/Lib/site-packages/*.dist-info/.
+Distributions: bitarray, bitstring, cffi, cryptography, ecdsa, esptool, intelhex, pycparser, pyserial, pyyaml, reedsolo, six, tibs

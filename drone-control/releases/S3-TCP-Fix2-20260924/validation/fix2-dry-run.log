@@ -1,0 +1,6 @@
+韌體 SHA-256 校驗通過。預定寫入（尚未接觸裝置）:
+0x0 bootloader.bin
+0x8000 partition-table.bin
+0x10000 ota_data_initial.bin
+0x20000 drone_bridge.bin
+流程: 選擇 COM → 確認 → 檢查 ESP32-S3/Flash 容量 → 完整備份 → 分區寫入及校驗

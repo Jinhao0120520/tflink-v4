@@ -1,0 +1,30 @@
+目標 COM7。請確認這是 ESP32-S3，不是飛控；關閉佔用序列埠的軟體，拆下螺旋槳。
+已取消，未開啟序列埠。
+目標 COM7。請確認這是 ESP32-S3，不是飛控；關閉佔用序列埠的軟體，拆下螺旋槳。
+韌體 SHA-256 校驗通過。預定寫入（尚未接觸裝置）:
+0x0 bootloader.bin
+0x8000 partition-table.bin
+0x10000 ota_data_initial.bin
+0x20000 drone_bridge.bin
+流程: 選擇 COM → 確認 → 檢查 ESP32-S3/Flash 容量 → 完整備份 → 分區寫入及校驗
+目標 COM7。請確認這是 ESP32-S3，不是飛控；關閉佔用序列埠的軟體，拆下螺旋槳。
+目標 COM7。請確認這是 ESP32-S3，不是飛控；關閉佔用序列埠的軟體，拆下螺旋槳。
+目標 COM7。請確認這是 ESP32-S3，不是飛控；關閉佔用序列埠的軟體，拆下螺旋槳。
+燒錄與 esptool 寫入校驗成功。備份: C:\WINDOWS\TEMP\tmp5g1k4pb5\backups\COM7-20260924-191327-before.bin
+日誌: C:\WINDOWS\TEMP\tmp5g1k4pb5\logs\flash-COM7-20260924-191327.log
+S3 重新啟動後，手機連上 DroneControl-S3 Wi-Fi，安裝配套 APK。
+test_bad_hash (__main__.FlashTests.test_bad_hash) ... ok
+test_bad_ports (__main__.FlashTests.test_bad_ports) ... ok
+test_cancel_does_not_open_port (__main__.FlashTests.test_cancel_does_not_open_port) ... ok
+test_chip_failure_stops_before_backup_or_write (__main__.FlashTests.test_chip_failure_stops_before_backup_or_write) ... ok
+test_dry_run_does_not_open_port (__main__.FlashTests.test_dry_run_does_not_open_port) ... ok
+test_missing_backup_stops_before_write (__main__.FlashTests.test_missing_backup_stops_before_write) ... ok
+test_name (__main__.FlashTests.test_name) ... ok
+test_number (__main__.FlashTests.test_number) ... ok
+test_small_flash_stops (__main__.FlashTests.test_small_flash_stops) ... ok
+test_success_order_no_erase (__main__.FlashTests.test_success_order_no_erase) ... ok
+
+----------------------------------------------------------------------
+Ran 10 tests in 0.021s
+
+OK

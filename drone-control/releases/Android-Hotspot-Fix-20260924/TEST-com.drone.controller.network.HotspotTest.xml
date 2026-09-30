@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="com.drone.controller.network.HotspotTest" tests="8" skipped="0" failures="0" errors="0" timestamp="2026-09-24T12:45:19.857Z" hostname="MZSU1234" time="0.022">
+  <properties/>
+  <testcase name="refusesChunkTruncation" classname="com.drone.controller.network.HotspotTest" time="0.015"/>
+  <testcase name="rejectsUnrelatedDevice" classname="com.drone.controller.network.HotspotTest" time="0.003"/>
+  <testcase name="subnetUsesDhcpPrefix" classname="com.drone.controller.network.HotspotTest" time="0.001"/>
+  <testcase name="refusesHugeChunk" classname="com.drone.controller.network.HotspotTest" time="0.0"/>
+  <testcase name="chunkedBodyHasNoChunkMetadata" classname="com.drone.controller.network.HotspotTest" time="0.001"/>
+  <testcase name="acceptsRealDiscovery" classname="com.drone.controller.network.HotspotTest" time="0.0"/>
+  <testcase name="refusesRedirect" classname="com.drone.controller.network.HotspotTest" time="0.0"/>
+  <testcase name="plainBody" classname="com.drone.controller.network.HotspotTest" time="0.0"/>
+  <system-out><![CDATA[]]></system-out>
+  <system-err><![CDATA[]]></system-err>
+</testsuite>
