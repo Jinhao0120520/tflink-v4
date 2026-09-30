@@ -1,0 +1,8 @@
+# Generated local build/tool state
+**/build/
+**/.gradle/
+**/.codex-build-temp/
+**/.tmp-toolchain/
+**/__pycache__/
+*.pyc
+local.properties
