@@ -1,0 +1,72 @@
+# Gradle & Android
+.gradle/
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+android/local.properties
+*.apk
+*.aab
+
+# PlatformIO, ESP-IDF & C/C++ builds
+.pio/
+**/.pio/
+firmware/**/build/
+firmware/**/sdkconfig
+firmware/**/sdkconfig.old
+drone-control/**/.codex-build-temp/
+drone-control/**/.tmp-toolchain/
+*.elf
+*.bin
+*.map
+
+# Node / ZeppOS
+**/node_modules/
+token-monitor/dist/
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Secrets, Flash Dumps & Scratch Logs
+certs/
+*.pem
+*.key
+backups/**/*.zip
+backups/**/*.asm
+backups/**/extracted_strings.txt
+backups/**/04_Conversation_and_Command_Logs/
+TFLink_V4.0_repo_seed_fixed.zip
+temp_step*.txt
+
+# Pretrained ML Model Weights (>20MB - 338MB)
+weights/
+models/*.onnx
+*.pt
+
+# IDE & OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+
+# PlatformIO / Node / Build caches
+.pio/
+**/.pio/
+token-monitor/node_modules/
+token-monitor/dist/
+
+# Large model weights, firmware binaries, archives & backups
+weights/
+models/*.onnx
+*.pt
+*.zip
+*.apj
+backups/
+scratch_peek_*.bin
+temp_step*.txt
+
+# Local certificates / keys
+certs/

@@ -1,0 +1,10 @@
+idf_component_register(
+    SRCS
+        "usb_frame_codec.c"
+        "ground_bridge_router.c"
+        "../../../air_xiao_s3/components/tflink/crc_x25.c"
+        "../../../air_xiao_s3/components/tflink/tf_frame.c"
+    INCLUDE_DIRS
+        "."
+        "../../../air_xiao_s3/components/tflink"
+)

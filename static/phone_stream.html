@@ -1,0 +1,479 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>TFLink 3D 空間體素 SLAM 掃描端</title>
+    <style>
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            user-select: none;
+            -webkit-user-select: none;
+        }
+        body {
+            background-color: #0d1117;
+            color: #f0f6fc;
+            overflow: hidden;
+            display: flex;
+            flex-direction: column;
+            height: 100vh;
+        }
+        #header {
+            padding: 10px 14px;
+            background: rgba(22, 27, 34, 0.95);
+            border-bottom: 1px solid #30363d;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            z-index: 10;
+        }
+        .title {
+            font-size: 15px;
+            font-weight: 600;
+            color: #58a6ff;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+        .status-badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            font-size: 12px;
+            padding: 4px 10px;
+            border-radius: 20px;
+            background: #21262d;
+            border: 1px solid #30363d;
+        }
+        .dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: #f85149;
+        }
+        .dot.connected {
+            background: #3fb950;
+            box-shadow: 0 0 8px #3fb950;
+        }
+
+        #lens-bar {
+            padding: 8px 12px;
+            background: #161b22;
+            border-bottom: 1px solid #30363d;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            z-index: 10;
+        }
+        #camera-select {
+            flex: 1;
+            background: #0d1117;
+            color: #c9d1d9;
+            border: 1px solid #30363d;
+            border-radius: 6px;
+            padding: 7px 10px;
+            font-size: 13px;
+            outline: none;
+        }
+        .zoom-group {
+            display: flex;
+            gap: 4px;
+        }
+        .zoom-btn {
+            background: #21262d;
+            border: 1px solid #30363d;
+            color: #8b949e;
+            padding: 6px 12px;
+            border-radius: 6px;
+            font-size: 13px;
+            font-weight: 700;
+            cursor: pointer;
+        }
+        .zoom-btn.active {
+            background: #1f6feb;
+            border-color: #58a6ff;
+            color: #fff;
+        }
+
+        #camera-container {
+            flex: 1;
+            position: relative;
+            background: #000;
+            overflow: hidden;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+        video {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+        }
+        #hud-overlay {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            pointer-events: none;
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+            padding: 14px;
+        }
+        .crosshair {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            width: 52px;
+            height: 52px;
+            border: 2px solid rgba(88, 166, 255, 0.6);
+            border-radius: 50%;
+        }
+        .crosshair::before, .crosshair::after {
+            content: '';
+            position: absolute;
+            background: rgba(88, 166, 255, 0.75);
+        }
+        .crosshair::before {
+            top: 50%;
+            left: -10px;
+            right: -10px;
+            height: 2px;
+            transform: translateY(-50%);
+        }
+        .crosshair::after {
+            left: 50%;
+            top: -10px;
+            bottom: -10px;
+            width: 2px;
+            transform: translateX(-50%);
+        }
+        .telemetry-card {
+            background: rgba(13, 17, 23, 0.85);
+            backdrop-filter: blur(8px);
+            border: 1px solid rgba(48, 54, 61, 0.8);
+            border-radius: 8px;
+            padding: 8px 12px;
+            font-size: 12px;
+            line-height: 1.6;
+        }
+        .val {
+            font-family: monospace;
+            color: #3fb950;
+            font-weight: bold;
+        }
+        #controls {
+            padding: 12px 14px;
+            background: rgba(22, 27, 34, 0.95);
+            border-top: 1px solid #30363d;
+            display: flex;
+            gap: 10px;
+            z-index: 10;
+        }
+        button.action-btn {
+            flex: 1;
+            padding: 12px;
+            font-size: 14px;
+            font-weight: 600;
+            border-radius: 8px;
+            border: none;
+            background: #238636;
+            color: #fff;
+            cursor: pointer;
+        }
+        button.action-btn:active {
+            background: #2ea043;
+        }
+        button.secondary {
+            background: #21262d;
+            border: 1px solid #30363d;
+            color: #c9d1d9;
+        }
+        button.danger {
+            background: #da3633;
+        }
+    </style>
+</head>
+<body>
+    <div id="header">
+        <div class="title">
+            <span>📐</span> TFLink 空間體素 SLAM
+        </div>
+        <div class="status-badge">
+            <div class="dot" id="status-dot"></div>
+            <span id="status-text">連線中...</span>
+        </div>
+    </div>
+
+    <!-- 鏡頭與變焦控制列 -->
+    <div id="lens-bar">
+        <select id="camera-select" onchange="onCameraSelected(this.value)">
+            <option value="">後置相機 (預設)</option>
+        </select>
+        <div class="zoom-group">
+            <button class="zoom-btn" id="btn-zoom-06" onclick="applyZoom(0.6)">0.6×</button>
+            <button class="zoom-btn active" id="btn-zoom-1" onclick="applyZoom(1.0)">1.0×</button>
+            <button class="zoom-btn" id="btn-zoom-2" onclick="applyZoom(2.0)">2.0×</button>
+        </div>
+    </div>
+
+    <div id="camera-container">
+        <video id="video" playsinline autoplay muted></video>
+        <div id="hud-overlay">
+            <div class="telemetry-card">
+                <div>目標主機: <span class="val">RTX 4070 Laptop</span></div>
+                <div>傳輸狀態: <span class="val" id="tx-status">啟動中</span> | <span class="val" id="fps-val">0.0 FPS</span></div>
+                <div>已傳影格: <span class="val" id="frame-count-val">0 幀</span> | 體素: <span class="val" id="voxel-val">0 blocks</span></div>
+            </div>
+            <div class="crosshair"></div>
+            <div class="telemetry-card">
+                <div>Reno 14 Pro 5G 陀螺儀:</div>
+                <div>Yaw: <span class="val" id="yaw-val">0°</span> | Pitch: <span class="val" id="pitch-val">0°</span> | Roll: <span class="val" id="roll-val">0°</span></div>
+                <div>牆面平滑整平: <span class="val">RANSAC 運行中</span></div>
+            </div>
+        </div>
+    </div>
+
+    <div id="controls">
+        <button class="action-btn" id="btn-toggle" onclick="toggleStreaming()">暫停傳輸</button>
+        <button class="action-btn secondary" onclick="cycleNextCamera()">切換鏡頭</button>
+        <button class="action-btn danger" onclick="resetMap()">重設地圖</button>
+    </div>
+
+    <canvas id="offscreen-canvas" style="display:none;"></canvas>
+
+    <script>
+        const video = document.getElementById('video');
+        const canvas = document.getElementById('offscreen-canvas');
+        const ctx = canvas.getContext('2d');
+        const statusDot = document.getElementById('status-dot');
+        const statusText = document.getElementById('status-text');
+        const fpsVal = document.getElementById('fps-val');
+        const txStatus = document.getElementById('tx-status');
+        const frameCountVal = document.getElementById('frame-count-val');
+        const voxelVal = document.getElementById('voxel-val');
+        const yawVal = document.getElementById('yaw-val');
+        const pitchVal = document.getElementById('pitch-val');
+        const rollVal = document.getElementById('roll-val');
+        const btnToggle = document.getElementById('btn-toggle');
+        const cameraSelect = document.getElementById('camera-select');
+
+        let ws = null;
+        let isStreaming = true;
+        let videoDevices = [];
+        let currentDeviceId = null;
+        let orientationData = { alpha: 0, beta: 0, gamma: 0 };
+        let totalSentFrames = 0;
+        let fpsCounter = 0;
+        let lastFpsTime = performance.now();
+
+        // 1. 監聽手機陀螺儀 (IMU)
+        window.addEventListener('deviceorientation', (e) => {
+            orientationData.alpha = e.alpha || 0;
+            orientationData.beta = e.beta || 0;
+            orientationData.gamma = e.gamma || 0;
+            
+            yawVal.textContent = orientationData.alpha.toFixed(1) + '°';
+            pitchVal.textContent = orientationData.beta.toFixed(1) + '°';
+            rollVal.textContent = orientationData.gamma.toFixed(1) + '°';
+        }, true);
+
+        // 2. 啟動鏡頭（直接以 environment 啟動，最快且最穩）
+        async function startCamera(deviceId = null) {
+            txStatus.textContent = "相機啟動中...";
+            if (window.stream) {
+                window.stream.getTracks().forEach(t => t.stop());
+                window.stream = null;
+                await new Promise(r => setTimeout(r, 150));
+            }
+
+            const constraints = {
+                video: deviceId 
+                    ? { deviceId: { exact: deviceId }, width: { ideal: 640 }, height: { ideal: 480 } }
+                    : { facingMode: { ideal: 'environment' }, width: { ideal: 640 }, height: { ideal: 480 } },
+                audio: false
+            };
+
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia(constraints);
+                window.stream = stream;
+                video.srcObject = stream;
+                await video.play();
+                currentDeviceId = deviceId;
+                txStatus.textContent = "鏡頭正常";
+
+                // 列舉鏡頭選單
+                refreshDeviceList();
+
+                // 嘗試強制 1.0x 變焦
+                await applyZoom(1.0);
+            } catch (err) {
+                console.error("相機錯誤:", err);
+                txStatus.textContent = "重試預設後鏡頭...";
+                if (deviceId) {
+                    setTimeout(() => startCamera(null), 300);
+                }
+            }
+        }
+
+        // 3. 列舉可用鏡頭
+        async function refreshDeviceList() {
+            try {
+                const devs = await navigator.mediaDevices.enumerateDevices();
+                videoDevices = devs.filter(d => d.kind === 'videoinput');
+                cameraSelect.innerHTML = '';
+                
+                videoDevices.forEach((dev, i) => {
+                    const opt = document.createElement('option');
+                    opt.value = dev.deviceId;
+                    let label = dev.label || `鏡頭 ${i + 1}`;
+                    if (label.toLowerCase().includes('0') || label.toLowerCase().includes('main')) {
+                        label = `[1x 主鏡頭] ${label}`;
+                    } else if (label.toLowerCase().includes('ultra') || label.toLowerCase().includes('wide')) {
+                        label = `[廣角] ${label}`;
+                    } else if (label.toLowerCase().includes('front')) {
+                        label = `[自拍] ${label}`;
+                    }
+                    opt.textContent = label;
+                    if (currentDeviceId && dev.deviceId === currentDeviceId) {
+                        opt.selected = true;
+                    }
+                    cameraSelect.appendChild(opt);
+                });
+            } catch(e) {}
+        }
+
+        // 4. 硬體變焦 (0.6x, 1.0x, 2.0x)
+        async function applyZoom(level) {
+            document.querySelectorAll('.zoom-btn').forEach(b => b.classList.remove('active'));
+            if (level <= 0.8) document.getElementById('btn-zoom-06')?.classList.add('active');
+            else if (level <= 1.5) document.getElementById('btn-zoom-1')?.classList.add('active');
+            else document.getElementById('btn-zoom-2')?.classList.add('active');
+
+            if (window.stream) {
+                const [track] = window.stream.getVideoTracks();
+                if (track && track.getCapabilities) {
+                    const cap = track.getCapabilities();
+                    if (cap.zoom) {
+                        const target = Math.max(cap.zoom.min, Math.min(cap.zoom.max, level));
+                        try {
+                            await track.applyConstraints({ advanced: [{ zoom: target }] });
+                            console.log(`變焦套用: ${target}x`);
+                        } catch (e) {
+                            console.warn("變焦不支援:", e);
+                        }
+                    }
+                }
+            }
+        }
+
+        function onCameraSelected(devId) {
+            if (devId) startCamera(devId);
+        }
+
+        function cycleNextCamera() {
+            if (videoDevices.length <= 1) return;
+            const curIdx = videoDevices.findIndex(d => d.deviceId === currentDeviceId);
+            const nextIdx = (curIdx + 1) % videoDevices.length;
+            const nextDev = videoDevices[nextIdx];
+            if (nextDev) {
+                cameraSelect.value = nextDev.deviceId;
+                startCamera(nextDev.deviceId);
+            }
+        }
+
+        // 5. 連接 WebSocket
+        function connectWebSocket() {
+            const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+            const wsUrl = `${proto}//${location.host}/ws/phone`;
+            
+            ws = new WebSocket(wsUrl);
+
+            ws.onopen = () => {
+                statusDot.classList.add('connected');
+                statusText.textContent = "已連線至電腦";
+                txStatus.textContent = "傳輸就緒";
+            };
+
+            ws.onclose = () => {
+                statusDot.classList.remove('connected');
+                statusText.textContent = "連線中斷，重試中...";
+                txStatus.textContent = "斷線重連中";
+                setTimeout(connectWebSocket, 1500);
+            };
+
+            ws.onerror = (err) => {
+                console.error("WS Error:", err);
+            };
+
+            ws.onmessage = (event) => {
+                try {
+                    const msg = JSON.parse(event.data);
+                    if (msg.voxels !== undefined) {
+                        voxelVal.textContent = msg.voxels + " blocks";
+                    }
+                } catch(e) {}
+            };
+        }
+
+        // 6. 連續影像傳輸 (以 video.readyState >= 2 為準)
+        function sendFrameLoop() {
+            if (isStreaming && ws && ws.readyState === WebSocket.OPEN && video.readyState >= 2) {
+                const targetW = 480;
+                const targetH = 360;
+                canvas.width = targetW;
+                canvas.height = targetH;
+                ctx.drawImage(video, 0, 0, targetW, targetH);
+                
+                const jpegData = canvas.toDataURL('image/jpeg', 0.65);
+                
+                const payload = {
+                    type: 'frame',
+                    image: jpegData,
+                    imu: orientationData,
+                    ts: Date.now()
+                };
+                
+                ws.send(JSON.stringify(payload));
+                
+                totalSentFrames++;
+                fpsCounter++;
+                frameCountVal.textContent = totalSentFrames + " 幀";
+                txStatus.textContent = "即時串流中";
+
+                const now = performance.now();
+                if (now - lastFpsTime >= 1000) {
+                    fpsVal.textContent = (fpsCounter * 1000 / (now - lastFpsTime)).toFixed(1) + " FPS";
+                    fpsCounter = 0;
+                    lastFpsTime = now;
+                }
+            }
+            setTimeout(sendFrameLoop, 65); // ~15 FPS
+        }
+
+        function toggleStreaming() {
+            isStreaming = !isStreaming;
+            btnToggle.textContent = isStreaming ? "暫停傳輸" : "繼續傳輸";
+            btnToggle.style.background = isStreaming ? "#238636" : "#8957e5";
+        }
+
+        function resetMap() {
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: 'reset' }));
+            }
+        }
+
+        // 頁面加載直接啟動
+        window.addEventListener('load', () => {
+            startCamera(null);
+            connectWebSocket();
+            sendFrameLoop();
+        });
+    </script>
+</body>
+</html>
