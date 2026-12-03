@@ -33,6 +33,14 @@
 
 ---
 
+## 3. 去中心化微型無人機蜂群 4D 戰術沙盤系統 (Swarm 4D Tactical Sandbox)
+
+- **主工程開發規劃書 (`MEP-01`)**：`docs/SWARM_4D_TACTICAL_SANDBOX_MASTER_PLAN.md`（涵蓋 Phase 0 單機物理閉環至 Phase 4 Unity DOTS 4D 語義沙盤與 ATC 防撞仲裁）。
+- **正式研發技術報告 (`TR-2026-TCU-SWARM-01`)**：`docs/TR_2026_SWARM_4D_TACTICAL_SANDBOX.md`（單目純視覺 Minecraft 離散體素建圖、158B ESP-NOW 戰術心跳包、Log 89 診斷與虛擬磁吸定錨）。
+- **單目 3D 體素建圖與 SLAM 原型**：`scripts/live_minecraft_voxels.py`、`scripts/phone_voxel_slam_server.py`、`scripts/rtsp_corridor_voxel_slam.py`。
+
+---
+
 ## 快速建置與測試指令
 
 ```powershell
