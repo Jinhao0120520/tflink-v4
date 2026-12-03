@@ -52,9 +52,10 @@ models/*.onnx
 .DS_Store
 Thumbs.db
 
-# PlatformIO / Node / Build caches
+# PlatformIO / Managed Components / Node / Build caches
 .pio/
 **/.pio/
+firmware/**/managed_components/
 token-monitor/node_modules/
 token-monitor/dist/
 
