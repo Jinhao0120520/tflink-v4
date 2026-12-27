@@ -1,0 +1,27 @@
+# ==============================================================================
+# ArduPilot H7V2 EKF3 ExternalNav Visual Yaw — Stage 1 Bench Validation Profile
+# Target companion: Seeed XIAO ESP32-S3 Sense (flow_flight_logger)
+#
+# IMPORTANT SAFETY STAGING:
+# - Stage 1 (THIS FILE): Keep COMPASS_ENABLE = 1 while verifying ESP32-S3
+#   VIS_YAW updates (20-30 Hz), static drift (< 1 deg / 60s), 90 deg rotation
+#   accuracy (< 2 deg), pure translation false rotation (< 1 deg), image-loss
+#   silence, and VISO_DELAY_MS calibration on the bench (props off!).
+# - Stage 2 (ONLY AFTER ALL 5 STAGE 1 TARGETS PASS ON HARDWARE):
+#   Set COMPASS_ENABLE = 0 and reboot the flight controller.
+# - Do NOT modify reference/4oo.param.
+# ==============================================================================
+
+AHRS_EKF_TYPE,3
+EK3_ENABLE,1
+EK3_SRC1_YAW,6
+VISO_TYPE,1
+# Allow ESP32-S3 yaw covariance[20] (~0.025..0.45 rad 1-sigma) to weight fusion:
+VISO_YAW_M_NSE,0.05
+# Stage 1 retains compass enabled until bench/log verification completes;
+# change to 0 in Stage 2 only after all 5 Stage 1 targets pass on hardware.
+COMPASS_ENABLE,1
+# Measure actual vision capture-to-MAVLink latency via USB `VIS_YAW` ("lat_ms")
+# + camera exposure half-frame (~15-35 ms) and EKF3 innovation phase lag before
+# locking VISO_DELAY_MS for flight:
+# VISO_DELAY_MS,30

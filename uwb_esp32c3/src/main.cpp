@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include "range_filter.h"
 #include <SPI.h>
 #include <DW1000Ng.hpp>
 #include <SPIporting.hpp>
@@ -29,6 +30,13 @@ static const uint8_t PIN_SS   = 7; // BU01 Pin 17 (CSn)
 // 天線延遲預設基準值 (亦可在 3D 上位機直接一鍵軟體校準偏移，免重燒)
 static uint16_t g_antennaDelay = 16436;
 
+// Build both endpoints with -DUWB_LEGACY_PHY=1 to use the original air settings.
+#ifndef UWB_LEGACY_PHY
+#define UWB_LEGACY_PHY 0
+#endif
+static constexpr uint16_t sfdTimeout = UWB_LEGACY_PHY ? 273 : 129;
+static constexpr uint16_t finalDelayUs = UWB_LEGACY_PHY ? 1000 : 2300;
+static uint32_t lastRadioActivityMs = 0;
 static device_configuration_t DEFAULT_CONFIG = {
     false,
     true,
@@ -37,10 +45,17 @@ static device_configuration_t DEFAULT_CONFIG = {
     false,
     SFDMode::STANDARD_SFD,
     Channel::CHANNEL_5,
+#if UWB_LEGACY_PHY
     DataRate::RATE_850KBPS,
     PulseFrequency::FREQ_16MHZ,
     PreambleLength::LEN_256,
     PreambleCode::CODE_3
+#else
+    DataRate::RATE_6800KBPS,
+    PulseFrequency::FREQ_64MHZ,
+    PreambleLength::LEN_128,
+    PreambleCode::CODE_9
+#endif
 };
 
 // 同時向原生 USB CDC (Serial) 與硬體 UART0 (Serial0) 安全非阻塞輸出，通吃所有 ESP32-C3 板型
@@ -54,8 +69,8 @@ static void dualPrintln(const char* line) {
 }
 
 static bool checkChipConnected(char* idOut, size_t idLen) {
+    SPIporting::setSPIspeed(SPIClock::FAST);
     char msg[128] = {0};
-    SPIporting::setSPIspeed(SPIClock::SLOW);
     DW1000Ng::getPrintableDeviceIdentifier(msg);
     strncpy(idOut, msg, idLen - 1);
     idOut[idLen - 1] = '\0';
@@ -73,28 +88,59 @@ static frame_filtering_configuration_t ANCHOR_FRAME_FILTER_CONFIG = {
 static byte tag_shortAddress[] = {0x05, 0x00};
 static uint16_t blink_rate = 60; // 約 12~15 Hz 即時更新率
 
-static float distBuf[5] = {0};
-static uint8_t bufIdx = 0;
-static bool bufFull = false;
+static RangeFilter rangeFilter;
+static uint32_t bootId;
 static uint32_t pktSeq = 0;
 static uint32_t lastHeartbeatMs = 0;
 static uint32_t lastRangeMs = 0;
 static char g_devId[64] = {0};
 static bool g_chipOk = false;
-static int g_misoPu = -1;
-static uint32_t g_idCs1 = 0;
-static uint32_t g_idCs4 = 0;
+
+static void emitRange(float raw, uint32_t stamp) {
+    const float rx = DW1000Ng::getReceivePower();
+    const float fp = DW1000Ng::getFirstPathPower();
+    const float delta = rx - fp;
+    float filtered = 0, speed = 0;
+    const char* reason = rangeFilter.update(raw, delta, stamp, filtered, speed);
+    // JSON numbers must be finite. Keep rejected observations available for calibration.
+    auto number = [](char (&buf)[24], float value) {
+        if (std::isfinite(value)) snprintf(buf, sizeof(buf), "%.3f", value);
+        else strcpy(buf, "null");
+    };
+    char rawText[24], rxText[24], fpText[24];
+    number(rawText, raw);
+    number(rxText, rx);
+    number(fpText, fp);
+    char out[256];
+    ++pktSeq;
+    if (reason) {
+        snprintf(out, sizeof(out),
+                 R"({"type":"uwb_rejected","seq":%lu,"boot":%lu,"t_ms":%lu,"raw_m":%s,"rssi":%s,"fp":%s,"reason":"%s"})",
+                 (unsigned long)pktSeq, (unsigned long)bootId, (unsigned long)stamp,
+                 rawText, rxText, fpText, reason);
+    } else {
+        lastRangeMs = stamp;
+        snprintf(out, sizeof(out),
+                 R"({"type":"uwb","seq":%lu,"boot":%lu,"t_ms":%lu,"raw_m":%s,"avg_m":%.3f,"speed_mps":%.3f,"rssi":%s,"fp":%s})",
+                 (unsigned long)pktSeq, (unsigned long)bootId, (unsigned long)stamp,
+                 rawText, filtered, speed, rxText, fpText);
+    }
+    dualPrintln(out);
+}
 
 static void initAnchorUwb() {
+    lastRadioActivityMs = millis();
     DW1000Ng::initializeNoInterrupt(PIN_SS, PIN_RST);
+    rangeFilter = RangeFilter{};
     g_chipOk = checkChipConnected(g_devId, sizeof(g_devId));
+    if (!g_chipOk) return;
 
     DW1000Ng::applyConfiguration(DEFAULT_CONFIG);
     DW1000Ng::enableFrameFiltering(ANCHOR_FRAME_FILTER_CONFIG);
     DW1000Ng::setEUI("AA:BB:CC:DD:EE:FF:00:01");
-    DW1000Ng::setPreambleDetectionTimeout(64);
-    DW1000Ng::setSfdDetectionTimeout(273);
-    DW1000Ng::setReceiveFrameWaitTimeoutPeriod(2000);
+    DW1000Ng::setPreambleDetectionTimeout(UWB_LEGACY_PHY ? 64 : 0);
+    DW1000Ng::setSfdDetectionTimeout(sfdTimeout);
+    DW1000Ng::setReceiveFrameWaitTimeoutPeriod(UWB_LEGACY_PHY ? 2000 : 4000);
     DW1000Ng::setNetworkId(RTLS_APP_ID);
     DW1000Ng::setDeviceAddress(1);
     DW1000Ng::setAntennaDelay(g_antennaDelay);
@@ -110,31 +156,7 @@ void setup() {
     delay(800);
 
     SPI.begin(PIN_SCK, PIN_MISO, PIN_MOSI);
-
-    // 快速硬體診斷：檢查 MISO 準位，並以低速直接讀取 DW1000 Reg 0x00 (測試 CS=1 與 CS=4)
-    pinMode(PIN_MISO, INPUT_PULLUP);
-    delay(2);
-    g_misoPu = digitalRead(PIN_MISO);
-    pinMode(PIN_MISO, INPUT);
-
-    auto probeReg0 = [&](uint8_t csPin) -> uint32_t {
-        pinMode(csPin, OUTPUT);
-        digitalWrite(csPin, HIGH);
-        delay(2);
-        SPI.beginTransaction(SPISettings(1000000, MSBFIRST, SPI_MODE0));
-        digitalWrite(csPin, LOW);
-        SPI.transfer(0x00);
-        uint32_t b0 = SPI.transfer(0x00);
-        uint32_t b1 = SPI.transfer(0x00);
-        uint32_t b2 = SPI.transfer(0x00);
-        uint32_t b3 = SPI.transfer(0x00);
-        digitalWrite(csPin, HIGH);
-        SPI.endTransaction();
-        return (b3 << 24) | (b2 << 16) | (b1 << 8) | b0;
-    };
-    g_idCs1 = probeReg0(1);
-    g_idCs4 = probeReg0(4);
-
+    bootId = esp_random();
     initAnchorUwb();
 
     char line[192];
@@ -150,25 +172,23 @@ void loop() {
     // 每 1.5 秒回報一次主機健康心跳 (方便上位機顯示晶片焊接狀態與等待從機提示)
     if (now - lastHeartbeatMs >= 1500) {
         lastHeartbeatMs = now;
-        g_chipOk = checkChipConnected(g_devId, sizeof(g_devId));
-        if (!g_chipOk) {
-            initAnchorUwb();
-        }
         char hb[240];
         snprintf(hb, sizeof(hb),
-                 "{\"type\":\"hb\",\"role\":\"ANCHOR\",\"chip_ok\":%s,\"dev_id\":\"%s\",\"miso_pu\":%d,\"cs1\":\"%08lX\",\"cs4\":\"%08lX\",\"age_ms\":%lu}",
+                 R"({"type":"hb","role":"ANCHOR","chip_ok":%s,"dev_id":"%s","age_ms":%lu})",
                  g_chipOk ? "true" : "false", g_devId,
-                 g_misoPu, (unsigned long)g_idCs1, (unsigned long)g_idCs4,
                  (unsigned long)(lastRangeMs == 0 ? 999999UL : (now - lastRangeMs)));
         dualPrintln(hb);
     }
 
+    if (now - lastRadioActivityMs > 2000) initAnchorUwb();
+    if (!g_chipOk) { delay(10); return; }
     if (DW1000Ng::isReceiveTimeout()) {
         DW1000Ng::clearReceiveTimeoutStatus();
         DW1000Ng::startReceive();
     }
 
     if (DW1000Ng::isReceiveDone()) {
+        lastRadioActivityMs = millis();
         DW1000Ng::clearReceiveStatus();
         size_t recv_len = DW1000Ng::getReceivedDataLength();
         if (recv_len > 0 && recv_len <= 64) {
@@ -182,30 +202,7 @@ void loop() {
                 RangeAcceptResult result = DW1000NgRTLS::anchorRangeAccept(
                     NextActivity::ACTIVITY_FINISHED, blink_rate
                 );
-                if (result.success && isfinite(result.range) && result.range > -5.0 && result.range < 250.0) {
-                    float rawDist = (float)result.range;
-                    if (rawDist < 0.0f) rawDist = 0.0f;
-
-                    distBuf[bufIdx] = rawDist;
-                    bufIdx = (bufIdx + 1) % 5;
-                    if (bufIdx == 0) bufFull = true;
-
-                    uint8_t count = bufFull ? 5 : bufIdx;
-                    float sum = 0.0f;
-                    for (uint8_t i = 0; i < count; i++) sum += distBuf[i];
-                    float avgDist = sum / (float)count;
-
-                    float rxPower = DW1000Ng::getReceivePower();
-                    float fpPower = DW1000Ng::getFirstPathPower();
-                    pktSeq++;
-                    lastRangeMs = millis();
-
-                    char out[220];
-                    snprintf(out, sizeof(out),
-                             "{\"type\":\"uwb\",\"seq\":%lu,\"raw_m\":%.3f,\"avg_m\":%.3f,\"rssi\":%.1f,\"fp\":%.1f}",
-                             (unsigned long)pktSeq, rawDist, avgDist, rxPower, fpPower);
-                    dualPrintln(out);
-                }
+                if (result.success) emitRange(result.range, millis());
             }
         }
         DW1000Ng::startReceive();
@@ -229,15 +226,17 @@ static char g_devId[64] = {0};
 static bool g_tagChipOk = false;
 
 static void initTagUwb() {
+    lastRadioActivityMs = millis();
     DW1000Ng::initializeNoInterrupt(PIN_SS, PIN_RST);
     g_tagChipOk = checkChipConnected(g_devId, sizeof(g_devId));
+    if (!g_tagChipOk) return;
 
     DW1000Ng::applyConfiguration(DEFAULT_CONFIG);
     DW1000Ng::enableFrameFiltering(TAG_FRAME_FILTER_CONFIG);
     DW1000Ng::setEUI("AA:BB:CC:DD:EE:FF:00:02");
-    DW1000Ng::setPreambleDetectionTimeout(15);
-    DW1000Ng::setSfdDetectionTimeout(273);
-    DW1000Ng::setReceiveFrameWaitTimeoutPeriod(1500);
+    DW1000Ng::setPreambleDetectionTimeout(UWB_LEGACY_PHY ? 15 : 0);
+    DW1000Ng::setSfdDetectionTimeout(sfdTimeout);
+    DW1000Ng::setReceiveFrameWaitTimeoutPeriod(UWB_LEGACY_PHY ? 1500 : 4000);
     DW1000Ng::setNetworkId(RTLS_APP_ID);
     DW1000Ng::setAntennaDelay(g_antennaDelay);
 }
@@ -264,10 +263,6 @@ void loop() {
     uint32_t now = millis();
     if (now - lastDiagMs >= 1500) {
         lastDiagMs = now;
-        g_tagChipOk = checkChipConnected(g_devId, sizeof(g_devId));
-        if (!g_tagChipOk) {
-            initTagUwb();
-        }
         char msg[160];
         snprintf(msg, sizeof(msg),
                  "{\"type\":\"tag_hb\",\"role\":\"TAG\",\"chip_ok\":%s,\"dev_id\":\"%s\",\"ok_cnt\":%lu}",
@@ -275,9 +270,15 @@ void loop() {
         dualPrintln(msg);
     }
 
+    if (now - lastRadioActivityMs > 2000) initTagUwb();
     if (g_tagChipOk) {
-        RangeInfrastructureResult res = DW1000NgRTLS::tagTwrLocalize(1000);
+        const auto request = DW1000NgRTLS::tagRangeRequest();
+        if (request.success) lastRadioActivityMs = millis();
+        const auto res = request.success
+            ? DW1000NgRTLS::tagRangeInfrastructure(request.target_anchor, finalDelayUs)
+            : RangeInfrastructureResult{false, 0};
         if (res.success) {
+            lastRadioActivityMs = millis();
             okCount++;
             if (res.new_blink_rate >= 30 && res.new_blink_rate <= 500) {
                 blink_rate = res.new_blink_rate;

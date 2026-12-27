@@ -52,16 +52,40 @@ class UwbState:
         self.history = deque(maxlen=240)  # (rel_sec, cal_m, raw_m)
         self.last_lines = deque(maxlen=12)
         self.start_mono = time.monotonic()
-        self._prev_cal_m = None
-        self._prev_cal_t = None
+        self._source = None
+        self._device_ms = None
+        self._sample_time = 0.0
+        self.last_rejected_mono = 0.0
 
     def add_log(self, line: str):
         with self.lock:
             self.last_lines.append(f"[{time.strftime('%H:%M:%S')}] {line[:140]}")
 
-    def update_measurement(self, raw_m: float, avg_m: float, rssi=None, fp=None, seq=None):
+    def update_measurement(self, raw_m: float, avg_m: float, rssi=None, fp=None, seq=None,
+                           t_ms=None, boot=None, speed_mps=None):
         now = time.monotonic()
+        if not all(math.isfinite(float(v)) for v in (raw_m, avg_m)):
+            return False
+        if t_ms is not None and (type(t_ms) is not int or not 0 <= t_ms <= 0xffffffff):
+            return False
         with self.lock:
+            source = (self.active_port, boot, t_ms is not None)
+            dt = None
+            if self._source != source:
+                self._source = source
+                self.rx_timestamps.clear()
+                self.hz = self.speed_mps = 0.0
+                self._sample_time = 0.0
+            elif t_ms is not None:
+                elapsed_ms = (t_ms - self._device_ms) & 0xffffffff
+                if not 0 < elapsed_ms < 0x80000000:
+                    return False
+                dt = elapsed_ms / 1000.0
+            else:
+                dt = now - self.last_rx_mono  # legacy firmware and demo
+            previous_range = self.avg_m
+            self._device_ms = t_ms
+            self._sample_time += dt or 0.0
             self.raw_m = max(0.0, float(raw_m))
             self.avg_m = max(0.0, float(avg_m))
             cal_m = max(0.0, self.avg_m + self.offset_m)
@@ -74,11 +98,11 @@ class UwbState:
             if self.max_m is None or cal_m > self.max_m:
                 self.max_m = cal_m
 
-            if self._prev_cal_t is not None and (now - self._prev_cal_t) > 0.02:
-                inst_v = (cal_m - self._prev_cal_m) / (now - self._prev_cal_t)
+            if speed_mps is not None and math.isfinite(float(speed_mps)):
+                self.speed_mps = float(speed_mps)
+            elif dt is not None and dt > 0.02:
+                inst_v = (self.avg_m - previous_range) / dt
                 self.speed_mps = 0.7 * self.speed_mps + 0.3 * inst_v
-            self._prev_cal_m = cal_m
-            self._prev_cal_t = now
 
             if rssi is not None:
                 self.rssi = float(rssi)
@@ -92,13 +116,14 @@ class UwbState:
             self.last_rx_mono = now
             self.last_hb_mono = now
             self.chip_ok = True
-            self.rx_timestamps.append(now)
+            self.rx_timestamps.append(self._sample_time)
             if len(self.rx_timestamps) >= 2:
                 span = self.rx_timestamps[-1] - self.rx_timestamps[0]
                 if span > 0.05:
                     self.hz = (len(self.rx_timestamps) - 1) / span
 
             self.history.append((round(now - self.start_mono, 2), round(cal_m, 3), round(self.raw_m, 3)))
+            return True
 
     def snapshot(self, ports_list):
         now = time.monotonic()
@@ -169,15 +194,25 @@ def parse_serial_line(line: str) -> bool:
             obj = json.loads(line)
             msg_type = obj.get("type", "")
             if msg_type == "uwb":
-                STATE.update_measurement(
-                    raw_m=obj.get("raw_m", 0.0),
+                accepted = STATE.update_measurement(
+                    raw_m=obj["raw_m"],
                     avg_m=obj.get("avg_m", obj.get("raw_m", 0.0)),
                     rssi=obj.get("rssi"),
                     fp=obj.get("fp"),
                     seq=obj.get("seq"),
+                    t_ms=obj.get("t_ms"), boot=obj.get("boot"), speed_mps=obj.get("speed_mps"),
                 )
+                if not accepted:
+                    return False
                 with STATE.lock:
                     STATE.status_text = f"即時測距連線中 ({STATE.active_port})"
+                return True
+            elif msg_type == "uwb_rejected":
+                with STATE.lock:
+                    STATE.last_hb_mono = STATE.last_rejected_mono = time.monotonic()
+                    STATE.chip_ok = True
+                    STATE.status_text = f"本筆未採用（{obj.get('reason', 'unknown')}）"
+                STATE.add_log(line)
                 return True
             elif msg_type in ("status", "hb"):
                 with STATE.lock:
@@ -185,7 +220,7 @@ def parse_serial_line(line: str) -> bool:
                     STATE.dev_id = str(obj.get("dev_id", ""))
                     STATE.last_hb_mono = time.monotonic()
                     if STATE.chip_ok:
-                        if STATE.last_rx_mono == 0 or (time.monotonic() - STATE.last_rx_mono > 2.5):
+                        if time.monotonic() - max(STATE.last_rx_mono, STATE.last_rejected_mono) > 2.5:
                             STATE.status_text = f"主機就緒 ({STATE.active_port}) — 等待從機 (Tag) 訊號..."
                     else:
                         STATE.status_text = f"主機已連上 ({STATE.active_port})，但未讀到 BU01 (請檢查焊接)"
@@ -858,9 +893,10 @@ async function pollState() {
     const data = await r.json();
     state = data;
 
-    document.getElementById('distM').textContent = data.cal_m.toFixed(2);
-    document.getElementById('distCm').textContent = (data.cal_m * 100).toFixed(1);
-    document.getElementById('rawM').textContent = data.avg_m.toFixed(2);
+    const fresh = data.age_ms >= 0 && data.age_ms <= 500;
+    document.getElementById('distM').textContent = fresh ? data.cal_m.toFixed(2) : '--';
+    document.getElementById('distCm').textContent = fresh ? (data.cal_m * 100).toFixed(1) : '--';
+    document.getElementById('rawM').textContent = fresh ? data.raw_m.toFixed(2) : '--';
 
     const sign = data.delta_m >= 0 ? '+' : '';
     const dEl = document.getElementById('deltaM');
@@ -869,7 +905,7 @@ async function pollState() {
 
     const spEl = document.getElementById('speedVal');
     const dirTxt = Math.abs(data.speed_mps) < 0.06 ? '' : (data.speed_mps > 0 ? ' ↗遠離' : ' ↘靠近');
-    spEl.textContent = `${Math.abs(data.speed_mps).toFixed(2)} m/s${dirTxt}`;
+    spEl.textContent = fresh ? `${Math.abs(data.speed_mps).toFixed(2)} m/s${dirTxt}` : '--';
 
     document.getElementById('minM').textContent = data.min_m !== null ? data.min_m.toFixed(2) + ' m' : '--';
     document.getElementById('maxM').textContent = data.max_m !== null ? data.max_m.toFixed(2) + ' m' : '--';
@@ -907,7 +943,7 @@ async function pollState() {
     }
 
     if (data.last_lines && data.last_lines.length) {
-      document.getElementById('logBox').innerHTML = data.last_lines.slice().reverse().join('<br>');
+      document.getElementById('logBox').innerText = data.last_lines.slice().reverse().join('\n');
     }
 
     renderChart();

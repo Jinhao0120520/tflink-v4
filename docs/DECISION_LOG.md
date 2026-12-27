@@ -347,3 +347,25 @@ User clarified the physical dual-S3 setup on `sparknavi-blue2`:
    - Consumes live FC `ATTITUDE` from `TELEM2` for Roll/Pitch slant-range projection decoupling and applies ArduPilot-verified `LANDING_TARGET` polarity (`angle_x = atan2(+right, down)`, `angle_y = atan2(-fwd, down)` per `[DEC-009]`).
 3. **Simultaneous Precision Landing + Indoor Positioning Output**:
    - Emits `LANDING_TARGET (#149)` (`MAV_FRAME_BODY_FRD`, `position_valid=1`), `VISION_POSITION_ESTIMATE (#102)`, and 4 Hz `NAMED_VALUE_FLOAT` (`ARU_ID`, `ARU_X`, `ARU_Y`, `ARU_Z`, `ARU_FPS`) observable in Mission Planner via the `TELEM1` S3 link.
+
+---
+
+## [DEC-013] Independent Dual-Path Visual Yaw Estimator for H7V2 EKF3 (`flow_flight_logger`)
+
+### Context
+The previous `flow_flight_logger/src/main.cpp` visual yaw loop initialized `g_visYawRad` from `g_yawRad` (`ATTITUDE_QUATERNION`), integrated FC IMU `dYawImu` every frame, gated keyframe updates against `dImuSinceAnchor`, and echoed `g_rollRad`/`g_pitchRad` into `VISION_POSITION_ESTIMATE (#102)`. When EKF3 uses `EK3_SRC1_YAW = 6` (ExternalNav) with `COMPASS_ENABLE = 0`, feeding EKF3's own fused yaw back as an external observation creates a circular feedback loop. It also lacked image-level failure gating and continued transmitting VPE on stale/disarmed/UWB-only frames.
+
+### Architecture & Resolution
+1. **Zero Circular Fusion (`flow_flight_logger/src/main.cpp`)**:
+   - Removed all reads of `g_yawRad`, `g_rollRad`, `g_pitchRad` from visual yaw initialization, integration, gating, and `VISION_POSITION_ESTIMATE` transmission (`roll = 0.0f`, `pitch = 0.0f`, `yaw = s.vis_yaw_rad`).
+   - Transmit `VISION_POSITION_ESTIMATE` at 20–30 Hz (`>= 25 ms` pacing) **only** when `s.yaw_valid` is true; immediately stop VPE transmission on image failure or staleness.
+2. **Exact 2D Procrustes & Image-Health Gating (`camera_optical_flow.h/.cpp`)**:
+   - Added work-image luma mean/std, clipped-pixel fraction, and interior Laplacian sharpness pre-gates (`kTooDark`, `kTooBright`, `kLowContrast`, `kBlurry`).
+   - Replaced small-angle linearized image-center rotation fit with exact 2D rigid consensus + 2-pass Huber-weighted centroid-centered Procrustes (Kabsch), computing true centroid spread, 2×2 spatial isotropy (`geometry_isotropy`), geometric reprojection residual (`geo_residual_px`), and Cramér-Rao `rot_sigma_rad`.
+   - Fixed pure-rotation false-zero rejection by including rotational pixel motion in `motion_sq`, and added `matchAnchorWithPrior(...)` for prior-centered keyframe searches.
+3. **Dual-Path Estimator (`flow_flight_logger/src/visual_yaw_estimator.h`)**:
+   - Path A (frame-to-frame) tracks rapid rotation; Path B (keyframe-anchored with prior-guided search and adaptive hopping) cancels cumulative integration drift; outputs dynamic `yaw_sigma_rad` (`covariance[20] = yaw_sigma_rad^2`) and state machine (`Uninitialized` / `Tracking` / `Degraded` / `Lost`) with `reset_counter` increments after >=1.0 s blackouts.
+4. **Staged ArduPilot Parameter Profile (`flow_flight_logger/params/ekf3_extnav_visual_yaw_stage1.param`)**:
+   - Keeps `reference/4oo.param` untouched; stages `EK3_SRC1_YAW=6`, `VISO_TYPE=1`, `AHRS_EKF_TYPE=3`, `EK3_ENABLE=1` with `COMPASS_ENABLE=1` for bench validation before `COMPASS_ENABLE=0` and `VISO_DELAY_MS` tuning.
+5. **Verification**:
+   - Synthetic host C++ pixel-level suite (`flow_flight_logger/tests/test_visual_yaw.cpp`) verified all 5 Stage 1 criteria in simulation; physical OV3660/H7V2 bench & flight tests remain hardware-pending.
