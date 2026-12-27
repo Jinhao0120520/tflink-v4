@@ -71,3 +71,7 @@ temp_step*.txt
 
 # Local certificates / keys
 certs/
+
+# Allow archived real flight logs under flight_logs/
+!flight_logs/**/*.bin
+!flight_logs/**/*.BIN

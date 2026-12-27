@@ -1,0 +1,141 @@
+{
+  "timestamp_local": "2026-12-27 05:32:28",
+  "duration_s": 10.0,
+  "nodes_usb": [
+    "A",
+    "B",
+    "C"
+  ],
+  "nvs": {
+    "A": {
+      "ant_delay": 16441,
+      "uwb_sck": 7,
+      "uwb_ok": true,
+      "cam_cal": {
+        "type": "cam_cal",
+        "focal": 104.0,
+        "custom_focal": false,
+        "yaw_deg": 4.0,
+        "lx_m": 0.089,
+        "ly_m": -0.019,
+        "saved": false
+      }
+    },
+    "B": {
+      "ant_delay": 16449,
+      "uwb_sck": 7,
+      "uwb_ok": true,
+      "cam_cal": {
+        "type": "cam_cal",
+        "focal": 104.0,
+        "custom_focal": false,
+        "yaw_deg": 4.0,
+        "lx_m": 0.089,
+        "ly_m": -0.019,
+        "saved": false
+      }
+    },
+    "C": {
+      "ant_delay": 16496,
+      "uwb_sck": 3,
+      "uwb_ok": true,
+      "cam_cal": {
+        "type": "cam_cal",
+        "focal": 180.0,
+        "custom_focal": true,
+        "yaw_deg": -2.8,
+        "lx_m": 0.055,
+        "ly_m": 0.014,
+        "saved": false
+      }
+    }
+  },
+  "hw_rates": {
+    "A": {
+      "attempts": 144,
+      "raw_success": 96,
+      "rejects": 48,
+      "raw_success_pct": 66.7,
+      "kalman_ok_delta": 96
+    },
+    "B": {
+      "attempts": 101,
+      "raw_success": 77,
+      "rejects": 24,
+      "raw_success_pct": 76.2,
+      "kalman_ok_delta": 77
+    },
+    "C": {
+      "attempts": 65,
+      "raw_success": 65,
+      "rejects": 0,
+      "raw_success_pct": 100.0,
+      "kalman_ok_delta": 65
+    }
+  },
+  "tri_gate_snapshots": {
+    "checked": 260,
+    "rejected_non_triangle": 0,
+    "accepted": 260
+  },
+  "edges": {
+    "AB": {
+      "mean_m": 1.1799,
+      "median_m": 1.1815,
+      "std_m": 0.0145,
+      "min_m": 1.144,
+      "max_m": 1.203,
+      "ddb_mean": 4.97,
+      "n_raw_los": 55,
+      "n_accepted": 54,
+      "rej_nlos": 0,
+      "rej_outlier_jump": 1
+    },
+    "AC": {
+      "mean_m": 1.1345,
+      "median_m": 1.134,
+      "std_m": 0.0128,
+      "min_m": 1.111,
+      "max_m": 1.165,
+      "ddb_mean": 3.89,
+      "n_raw_los": 43,
+      "n_accepted": 43,
+      "rej_nlos": 0,
+      "rej_outlier_jump": 0
+    },
+    "BC": {
+      "mean_m": 1.2074,
+      "median_m": 1.204,
+      "std_m": 0.011,
+      "min_m": 1.189,
+      "max_m": 1.233,
+      "ddb_mean": 9.67,
+      "n_raw_los": 23,
+      "n_accepted": 23,
+      "rej_nlos": 0,
+      "rej_outlier_jump": 0
+    }
+  },
+  "triangle": {
+    "valid": true,
+    "angle_A_deg": 62.62,
+    "angle_B_deg": 56.76,
+    "angle_C_deg": 60.62,
+    "perimeter_m": 3.5195,
+    "area_m2": 0.5949,
+    "vertices_ned_m": {
+      "C_front": {
+        "N_m": 0.6728,
+        "E_m": 0.0118
+      },
+      "A_right_rear": {
+        "N_m": -0.3062,
+        "E_m": 0.5841
+      },
+      "B_left_rear": {
+        "N_m": -0.3666,
+        "E_m": -0.5959
+      }
+    }
+  }
+}
