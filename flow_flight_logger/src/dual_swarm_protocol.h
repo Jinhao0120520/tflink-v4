@@ -173,7 +173,10 @@ struct VrbFleetCmdPkt {
     float payload_mass_kg;     // Slung-load mass mg (0 when unloaded)
     float tether_len_m;        // Rope length l (m, 0 when unloaded)
     float drone_mass_kg;       // Single drone mass (kg, for a_rad_ff scaling)
-    uint16_t rc_ch[8];         // Raw RC CH1..CH8 for synchronized arm/CH5/CH6-LAND/CH7-EStop
+    uint16_t rc_ch[8];         // Full raw RC CH1..CH8 (us) for synchronized arm/CH5/CH6-LAND/CH7-EStop
+    float theta_orbit_rad;     // Authoritative cumulative orbit angle from Leader A (rad, +CW)
+    float g_ref_n_m;           // Authoritative fleet centroid target North (m)
+    float g_ref_e_m;           // Authoritative fleet centroid target East (m)
 };
 static_assert(sizeof(VrbFleetCmdPkt) <= 250, "VrbFleetCmdPkt exceeds ESP-NOW MTU");
 
@@ -194,6 +197,9 @@ struct VrbPeerStatePkt {
     float d_ab_m;              // Local filtered UWB distance A<->B (NAN if unknown)
     float d_ac_m;              // Local filtered UWB distance A<->C (NAN if unknown)
     float d_bc_m;              // Local filtered UWB distance B<->C (NAN if unknown)
+    uint16_t ab_cnt;           // Monotonic filtered sample counter for A<->B edge
+    uint16_t ac_cnt;           // Monotonic filtered sample counter for A<->C edge
+    uint16_t bc_cnt;           // Monotonic filtered sample counter for B<->C edge
 };
 static_assert(sizeof(VrbPeerStatePkt) <= 250, "VrbPeerStatePkt exceeds ESP-NOW MTU");
 

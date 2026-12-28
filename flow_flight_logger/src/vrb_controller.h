@@ -6,44 +6,74 @@
 namespace vrb {
 
 // ============================================================================
-// Virtual Rigid Body (VRB) v4 — Symmetric 3-Drone Controller
+// Virtual Rigid Body (VRB) v5 — Decoupled Ground-Centroid + Equal-Triangle
+// RANGE + orbit2 Controller (based on Codex 8,082-run digital twin & orbit2)
 // Top-down geometry (all noses pointing +N, centroid at (0, 0), R = L / sqrt(3)):
 //   Vertex 0 — C (Node 7, Front Apex, Nose LED):          (+R,     0)
 //   Vertex 1 — A (Node 5, Right-Rear, RC Repeater, BR):   (-0.5*R, +0.5*L)
 //   Vertex 2 — B (Node 6, Left-Rear, BL):                 (-0.5*R, -0.5*L)
+// Edges:
+//   0 = AB (vtx 1 <-> 2), 1 = AC (vtx 1 <-> 0), 2 = BC (vtx 2 <-> 0)
 // Chirality locked CW: C -> A -> B (CCW: C -> B -> A) in NED (+N, +E, +D).
 // Header-only C++17 with no Arduino dependencies (safe for host tests).
 // ============================================================================
 
 constexpr float kSqrt3 = 1.7320508f;
 constexpr float kGravity = 9.80665f;
-constexpr float kLMin = 0.95f;           // Min side length (avoid downwash interaction)
-constexpr float kLMax = 2.00f;           // Max indoor side length
-constexpr float kAFleetMax = 1.35f;      // m/s^2 indoor translation ramp cap
-constexpr float kDLRateMax = 0.35f;      // m/s synchronized scaling rate cap
-constexpr float kOmegaMax = 0.60f;       // rad/s fixed-heading orbit cap
-constexpr float kAlphaOrbitMax = 0.80f;  // rad/s^2 orbit angular accel cap
-constexpr float kSinThetaMax = 0.6428f;  // sin(40 deg) hard ceiling (sweet spot 25..35 deg)
-constexpr float kCeilingZM = 1.95f;      // Indoor ceiling guard (m)
+constexpr float kLMin = 0.95f;             // Min side length (avoid downwash interaction)
+constexpr float kLMax = 2.00f;             // Max indoor side length
+constexpr float kStopSepM = 0.70f;         // Hard proximity stop separation (m)
+constexpr float kAFleetMax = 0.90f;        // m/s^2 indoor translation ramp cap
+constexpr float kDLRateMax = 0.25f;        // m/s synchronized scaling rate cap
+constexpr float kOmegaMax = 0.26f;         // rad/s (~15 deg/s) smooth fixed-heading orbit cap
+constexpr float kAlphaOrbitMax = 0.25f;    // rad/s^2 (~14 deg/s^2) orbit angular accel cap
+constexpr float kYawFollowKp = 1.60f;      // rad/s per rad rigid-body heading lock (C->theta, A/B->C)
+constexpr float kYawRateMax = 0.45f;       // rad/s (~26 deg/s) coordinated yaw rate cap
+constexpr float kSinThetaMax = 0.6428f;    // sin(40 deg) hard ceiling (sweet spot 25..35 deg)
+constexpr float kCeilingZM = 1.95f;        // Indoor ceiling guard (m)
 
-// Symmetric spring-damper & height consensus gains
-constexpr float kEdgeDeadbandM = 0.04f;  // +/-4 cm deadband against UWB jitter
-constexpr float kSpringKp = 0.65f;       // (m/s) per m
-constexpr float kSpringKd = 0.25f;       // damping on projected relative velocity
-constexpr float kSpringVMax = 0.45f;     // m/s cap on rigidity correction
-constexpr float kHeightKp = 0.85f;       // (m/s) per m to target z*
-constexpr float kHeightConsK = 0.35f;    // (m/s) per m neighbor height consensus
-constexpr float kHeightVMax = 0.45f;     // m/s vertical correction cap
-constexpr float kVelXyMax = 1.60f;       // m/s final XY safety clamp
-constexpr float kAccXyMax = 3.50f;       // m/s^2 final XY accel FF safety clamp
-constexpr float kUwbBlendAlpha = 0.15f;  // complementary blend per 50 Hz tick
+// Decoupled ground-centroid & UWB-primary equal-triangle controller (v5.2)
+// UWB drives pairwise triangle separation directly (zero-mean); optical flow provides
+// inter-sample prediction, rotation phase, ground-center hold, and velocity damping.
+constexpr float kCenterKp = 0.85f;         // (m/s) per m ground-centroid lock (auxiliary flow hold)
+constexpr float kCenterKd = 0.22f;         // damping on fleet mean velocity error
+constexpr float kShapeKp = 0.65f;          // (m/s) per m vertex phase/shape lock
+constexpr float kShapeKd = 0.25f;          // flow damping on relative velocity error
+constexpr float kUwbDirectKp = 1.15f;      // (m/s) per m direct UWB edge pull-in (d > L*)
+constexpr float kUwbShrinkKp = 1.65f;      // (m/s) per m direct UWB anti-shrink push-out (d < L*)
+constexpr float kFbSmoothTauS = 0.12f;     // LPF tau on observer feedback only (orbit2)
+constexpr float kEdgeFuseGain = 0.80f;     // UWB-primary equal-and-opposite gain per fresh edge
+constexpr float kEdgeJumpGateM = 0.22f;    // single-edge outlier jump threshold (m)
+constexpr float kEdgeJumpConsistentM = 0.15f; // inter-sample consistency for 4-sample confirm (m)
+constexpr uint8_t kEdgeJumpConfirm = 4U;   // consecutive consistent samples required to accept a jump
+constexpr uint32_t kEdgeMaxAgeMs = 1500U;  // max age before triangle marked invalid
+constexpr float kTriEngageErrM = 0.065f;   // unlock shape lock above 6.5 cm vertex error
+constexpr float kTriReleaseErrM = 0.030f;  // lock dead-still inside 3.0 cm vertex error
+constexpr float kEdgeEngageErrM = 0.040f;  // unlock if any accepted UWB edge deviates > 4.0 cm from L*
+constexpr float kEdgeReleaseErrM = 0.025f; // allow lock only when all 3 edges within 2.5 cm of L*
+constexpr float kHeightKp = 0.85f;         // (m/s) per m to target z*
+constexpr float kHeightConsK = 0.35f;      // (m/s) per m neighbor height consensus
+constexpr float kHeightVMax = 0.40f;       // m/s vertical correction cap
+constexpr float kVelXyMax = 0.45f;         // m/s common proportional XY speed cap
+constexpr float kVelSlewMax = 0.70f;       // m/s^2 common proportional XY slew cap
+constexpr float kAccXyMax = 3.50f;         // m/s^2 legacy accel clamp (kept zero in vel-only mode)
 
 // Nominal unit outward directions from centroid for vertices 0=C, 1=A, 2=B
 constexpr float kNomDirN[3] = { 1.0f, -0.5f, -0.5f };
 constexpr float kNomDirE[3] = { 0.0f,  0.8660254f, -0.8660254f };
 
+// Edge index -> endpoint vertex pair: 0=AB(1,2), 1=AC(1,0), 2=BC(2,0)
+constexpr int kEdgeA[3] = { 1, 1, 2 };
+constexpr int kEdgeB[3] = { 2, 0, 0 };
+
 inline float clampf(float x, float lo, float hi) {
     return fmaxf(lo, fminf(hi, x));
+}
+
+inline float wrapPi(float a) {
+    if (!isfinite(a)) return 0.0f;
+    constexpr float kTwoPi = 6.28318531f;
+    return remainderf(a, kTwoPi);
 }
 
 inline int nodeToVertex(uint8_t nodeId) {
@@ -78,6 +108,9 @@ struct VrbRampState {
     float target_L = 1.00f;
     float dL_dt = 0.0f;
     float target_z = 1.00f;
+    float theta_orbit = 0.0f;
+    float g_ref_n = 0.0f;
+    float g_ref_e = 0.0f;
 };
 
 inline void stepFleetRamp(VrbRampState& st,
@@ -106,13 +139,16 @@ inline void stepFleetRamp(VrbRampState& st,
     }
     st.v_fleet_n += st.a_fleet_n * dt_s;
     st.v_fleet_e += st.a_fleet_e * dt_s;
+    st.g_ref_n += st.v_fleet_n * dt_s;
+    st.g_ref_e += st.v_fleet_e * dt_s;
 
-    // Fixed-heading orbit angular velocity ramp
+    // Fixed-heading orbit angular velocity ramp (+CW viewed from above in NED)
     const float omegaClamped = clampf(omega_des, -kOmegaMax, kOmegaMax);
     const float dOmega = clampf(omegaClamped - st.omega_orbit,
                                 -kAlphaOrbitMax * dt_s, kAlphaOrbitMax * dt_s);
     st.alpha_orbit = dOmega / dt_s;
     st.omega_orbit += dOmega;
+    st.theta_orbit += st.omega_orbit * dt_s;
 
     // Side-length L* clamp (also enforce tether angle theta <= 40 deg when loaded)
     float LMaxEff = kLMax;
@@ -137,98 +173,92 @@ inline void stepFleetRamp(VrbRampState& st,
 }
 
 // ============================================================================
-// 2. Infrastructure-Free Scalar UWB + Flow Complementary 2D Triangle Estimator
+// 2. Decoupled Ground-Frame Flow + Per-Edge Single-Fusion UWB Triangle Estimator
 //    Vertices: 0 = C (Front), 1 = A (Right-Rear), 2 = B (Left-Rear)
+//    pN, pE are kept in ground frame relative to initial centroid G0 = (0, 0).
 // ============================================================================
 
 struct VrbTriEst {
-    float pN[3];
-    float pE[3];
+    float pN[3] = {0.0f, 0.0f, 0.0f};
+    float pE[3] = {0.0f, 0.0f, 0.0f};
     bool initialized = false;
     bool uwb_tri_valid = false;
+    bool stopTooClose = false;
     uint8_t uwb_jump_streak = 0;
+
+    // Per-edge single-fusion + 4-sample jump-confirmation state (0=AB, 1=AC, 2=BC)
+    uint16_t lastEdgeCnt[3] = {0U, 0U, 0U};
+    bool hasEdgeCnt[3] = {false, false, false};
+    uint32_t lastEdgeMs[3] = {0U, 0U, 0U};
+    float jumpBuf[3][kEdgeJumpConfirm] = {};
+    uint8_t jumpCnt[3] = {0U, 0U, 0U};
+    float lastAcceptedM[3] = {0.0f, 0.0f, 0.0f};
+    bool edgeAccepted[3] = {false, false, false};
+
+    // Controller LPF (observer feedback only), common-limited last command, and lock latch
+    float fbFiltN[3] = {0.0f, 0.0f, 0.0f};
+    float fbFiltE[3] = {0.0f, 0.0f, 0.0f};
+    float lastCmdN[3] = {0.0f, 0.0f, 0.0f};
+    float lastCmdE[3] = {0.0f, 0.0f, 0.0f};
+    bool shapeLocked = false;
 };
 
-inline void resetTriangleEstimate(VrbTriEst& est, float L_init = 1.00f) {
-    const float R = L_init / kSqrt3;
+inline void clearControllerState(VrbTriEst& est) {
     for (int i = 0; i < 3; ++i) {
-        est.pN[i] = R * kNomDirN[i];
-        est.pE[i] = R * kNomDirE[i];
+        est.fbFiltN[i] = 0.0f;
+        est.fbFiltE[i] = 0.0f;
+        est.lastCmdN[i] = 0.0f;
+        est.lastCmdE[i] = 0.0f;
+        est.lastEdgeCnt[i] = 0U;
+        est.hasEdgeCnt[i] = false;
+        est.lastEdgeMs[i] = 0U;
+        est.jumpCnt[i] = 0U;
+        est.lastAcceptedM[i] = 0.0f;
+        est.edgeAccepted[i] = false;
+        for (uint8_t k = 0U; k < kEdgeJumpConfirm; ++k) {
+            est.jumpBuf[i][k] = 0.0f;
+        }
+    }
+    est.uwb_jump_streak = 0U;
+    est.stopTooClose = false;
+    est.shapeLocked = false;
+}
+
+inline void resetTriangleEstimate(VrbTriEst& est, float L_init = 1.00f, float init_theta_rad = 0.0f) {
+    clearControllerState(est);
+    const float R = L_init / kSqrt3;
+    const float ct = cosf(init_theta_rad);
+    const float st = sinf(init_theta_rad);
+    for (int i = 0; i < 3; ++i) {
+        const float n0 = R * kNomDirN[i];
+        const float e0 = R * kNomDirE[i];
+        est.pN[i] = n0 * ct - e0 * st;
+        est.pE[i] = n0 * st + e0 * ct;
     }
     est.initialized = true;
     est.uwb_tri_valid = false;
-    est.uwb_jump_streak = 0;
 }
 
-inline void updateTriangleEstimate(VrbTriEst& est,
-                                   const float vx_n[3],
-                                   const float vy_e[3],
-                                   const bool vel_valid[3],
-                                   float d_ab_m,
-                                   float d_ac_m,
-                                   float d_bc_m,
-                                   float dt_s,
-                                   float L_fallback = 1.00f) {
-    if (!est.initialized) {
-        resetTriangleEstimate(est, L_fallback);
-    }
+inline bool triangleInequalityOk(float dAB, float dAC, float dBC, float margin = 0.05f) {
+    return isfinite(dAB) && isfinite(dAC) && isfinite(dBC) &&
+           dAB > 0.25f && dAC > 0.25f && dBC > 0.25f &&
+           (dAC + dBC > dAB + margin) &&
+           (dAC + dAB > dBC + margin) &&
+           (dBC + dAB > dAC + margin);
+}
 
-    // Step A: Predict relative 2D positions from exchanged optical-flow velocities
-    if (dt_s > 1e-4f && dt_s <= 0.25f) {
-        float meanVN = 0.0f, meanVE = 0.0f;
-        int cnt = 0;
-        for (int i = 0; i < 3; ++i) {
-            if (vel_valid[i] && isfinite(vx_n[i]) && isfinite(vy_e[i])) {
-                meanVN += vx_n[i];
-                meanVE += vy_e[i];
-                ++cnt;
-            }
-        }
-        if (cnt > 0) {
-            meanVN /= static_cast<float>(cnt);
-            meanVE /= static_cast<float>(cnt);
-            for (int i = 0; i < 3; ++i) {
-                const float vn = vel_valid[i] && isfinite(vx_n[i]) ? vx_n[i] : meanVN;
-                const float ve = vel_valid[i] && isfinite(vy_e[i]) ? vy_e[i] : meanVE;
-                est.pN[i] += (vn - meanVN) * dt_s;
-                est.pE[i] += (ve - meanVE) * dt_s;
-            }
-        }
-    }
-
-    // Step B: Re-center centroid to (0, 0)
-    const float cN0 = (est.pN[0] + est.pN[1] + est.pN[2]) / 3.0f;
-    const float cE0 = (est.pE[0] + est.pE[1] + est.pE[2]) / 3.0f;
-    for (int i = 0; i < 3; ++i) {
-        est.pN[i] -= cN0;
-        est.pE[i] -= cE0;
-    }
-
-    // Step C: Scalar UWB law-of-cosines update with locked CW C -> A -> B chirality
-    const bool okRanges = isfinite(d_ab_m) && isfinite(d_ac_m) && isfinite(d_bc_m) &&
-                          d_ab_m > 0.25f && d_ac_m > 0.25f && d_bc_m > 0.25f &&
-                          (d_ac_m + d_bc_m > d_ab_m + 0.05f) &&
-                          (d_ac_m + d_ab_m > d_bc_m + 0.05f) &&
-                          (d_bc_m + d_ab_m > d_ac_m + 0.05f);
-    if (!okRanges) {
-        est.uwb_tri_valid = false;
-        est.uwb_jump_streak = 0;
+inline void resetTriangleEstimateFromEdges(VrbTriEst& est,
+                                           float d_ab_m,
+                                           float d_ac_m,
+                                           float d_bc_m,
+                                           float L_fallback = 1.00f,
+                                           uint32_t now_ms = 0U,
+                                           float init_theta_rad = 0.0f) {
+    if (!triangleInequalityOk(d_ab_m, d_ac_m, d_bc_m, 0.05f)) {
+        resetTriangleEstimate(est, L_fallback, init_theta_rad);
         return;
     }
-    // Reject sudden non-physical UWB jump spikes so out-of-triangle outliers never enter state
-    if (est.uwb_tri_valid) {
-        const float curAC = hypotf(est.pN[0] - est.pN[1], est.pE[0] - est.pE[1]);
-        const float curBC = hypotf(est.pN[0] - est.pN[2], est.pE[0] - est.pE[2]);
-        const float curAB = hypotf(est.pN[1] - est.pN[2], est.pE[1] - est.pE[2]);
-        if (curAB > 0.25f && curAC > 0.25f && curBC > 0.25f &&
-            (fabsf(d_ab_m - curAB) > 0.45f || fabsf(d_ac_m - curAC) > 0.45f || fabsf(d_bc_m - curBC) > 0.45f)) {
-            if (++est.uwb_jump_streak < 5U) {
-                return;
-            }
-        }
-    }
-    est.uwb_jump_streak = 0;
-    est.uwb_tri_valid = true;
+    clearControllerState(est);
 
     // Law of cosines at front apex C (0): opposite side is AB
     const float cosC = clampf(
@@ -242,48 +272,210 @@ inline void updateTriangleEstimate(VrbTriEst& est,
     //   B (Left-Rear,  idx=2): thetaB = -pi + 0.5*gamma -> N < 0, E < 0
     const float thetaA = kPi - 0.5f * gamma;
     const float thetaB = -kPi + 0.5f * gamma;
-    float uN[3] = { 0.0f, d_ac_m * cosf(thetaA), d_bc_m * cosf(thetaB) };
-    float uE[3] = { 0.0f, d_ac_m * sinf(thetaA), d_bc_m * sinf(thetaB) };
-
-    const float uCN = (uN[0] + uN[1] + uN[2]) / 3.0f;
-    const float uCE = (uE[0] + uE[1] + uE[2]) / 3.0f;
-    // 2D Kabsch optimal rotation across all 3 vertices (immune to asymmetric UWB edge bias)
-    float kDot = 0.0f;
-    float kCross = 0.0f;
+    const float uN[3] = { 0.0f, d_ac_m * cosf(thetaA), d_bc_m * cosf(thetaB) };
+    const float uE[3] = { 0.0f, d_ac_m * sinf(thetaA), d_bc_m * sinf(thetaB) };
+    const float cN = (uN[0] + uN[1] + uN[2]) / 3.0f;
+    const float cE = (uE[0] + uE[1] + uE[2]) / 3.0f;
+    const float ct = cosf(init_theta_rad);
+    const float st = sinf(init_theta_rad);
     for (int i = 0; i < 3; ++i) {
-        uN[i] -= uCN;
-        uE[i] -= uCE;
-        kDot += uN[i] * est.pN[i] + uE[i] * est.pE[i];
-        kCross += uN[i] * est.pE[i] - uE[i] * est.pN[i];
+        const float n0 = uN[i] - cN;
+        const float e0 = uE[i] - cE;
+        est.pN[i] = n0 * ct - e0 * st;
+        est.pE[i] = n0 * st + e0 * ct;
     }
-    const float phi = (kDot * kDot + kCross * kCross > 1e-4f) ? atan2f(kCross, kDot) : 0.0f;
-    const float cPhi = cosf(phi);
-    const float sPhi = sinf(phi);
-    for (int i = 0; i < 3; ++i) {
-        const float rN = cPhi * uN[i] - sPhi * uE[i];
-        const float rE = sPhi * uN[i] + cPhi * uE[i];
-        est.pN[i] = (1.0f - kUwbBlendAlpha) * est.pN[i] + kUwbBlendAlpha * rN;
-        est.pE[i] = (1.0f - kUwbBlendAlpha) * est.pE[i] + kUwbBlendAlpha * rE;
+
+    est.lastAcceptedM[0] = d_ab_m;
+    est.lastAcceptedM[1] = d_ac_m;
+    est.lastAcceptedM[2] = d_bc_m;
+    for (int e = 0; e < 3; ++e) {
+        est.edgeAccepted[e] = true;
+        est.lastEdgeMs[e] = now_ms;
+    }
+    est.stopTooClose = (d_ab_m <= kStopSepM) || (d_ac_m <= kStopSepM) || (d_bc_m <= kStopSepM);
+    est.initialized = true;
+    est.uwb_tri_valid = true;
+}
+
+inline void updateTriangleEstimate(VrbTriEst& est,
+                                   const float vx_n[3],
+                                   const float vy_e[3],
+                                   const bool vel_valid[3],
+                                   const float edge_m[3],
+                                   const uint16_t edge_cnt[3],
+                                   const bool edge_valid[3],
+                                   uint32_t now_ms,
+                                   float dt_s,
+                                   float L_fallback = 1.00f) {
+    if (!est.initialized) {
+        resetTriangleEstimateFromEdges(est,
+                                       edge_valid[0] ? edge_m[0] : NAN,
+                                       edge_valid[1] ? edge_m[1] : NAN,
+                                       edge_valid[2] ? edge_m[2] : NAN,
+                                       L_fallback,
+                                       now_ms);
+    }
+
+    // Step A: Ground-frame optical-flow velocity prediction (DO NOT subtract mean velocity!)
+    if (dt_s > 1e-4f && dt_s <= 0.25f) {
+        for (int i = 0; i < 3; ++i) {
+            if (vel_valid[i] && isfinite(vx_n[i]) && isfinite(vy_e[i])) {
+                est.pN[i] += vx_n[i] * dt_s;
+                est.pE[i] += vy_e[i] * dt_s;
+            }
+        }
+    }
+
+    // Step B: Fresh-only, per-edge single-fusion with 4-sample outlier gate
+    // Equal-and-opposite correction strictly preserves centroid G_hat!
+    for (int e = 0; e < 3; ++e) {
+        if (!edge_valid[e] || !isfinite(edge_m[e]) || edge_m[e] < 0.25f || edge_m[e] > 6.0f) {
+            continue;
+        }
+        // Only fuse each fresh edge sample once (prevents 50 Hz over-weighting of stale UWB).
+        if (est.hasEdgeCnt[e] && edge_cnt[e] == est.lastEdgeCnt[e]) {
+            continue;
+        }
+        est.hasEdgeCnt[e] = true;
+        est.lastEdgeCnt[e] = edge_cnt[e];
+
+        const int a = kEdgeA[e];
+        const int b = kEdgeB[e];
+        const float dN = est.pN[a] - est.pN[b];
+        const float dE = est.pE[a] - est.pE[b];
+        const float l = hypotf(dN, dE);
+        if (l < 0.15f) continue;
+
+        const float meas = edge_m[e];
+        const bool bigJump = (fabsf(meas - l) > kEdgeJumpGateM);
+
+        // Triangle inequality check against the other two accepted edges
+        const int o1 = (e == 0) ? 1 : 0;
+        const int o2 = (e == 2) ? 1 : 2;
+        bool triViol = false;
+        if (est.edgeAccepted[o1] && est.edgeAccepted[o2]) {
+            const float s1 = est.lastAcceptedM[o1];
+            const float s2 = est.lastAcceptedM[o2];
+            triViol = (meas >= s1 + s2 - 0.05f) || (meas <= fabsf(s1 - s2) + 0.05f);
+        }
+
+        float dUse = meas;
+        if (bigJump || triViol) {
+            if (est.jumpCnt[e] > 0U &&
+                fabsf(meas - est.jumpBuf[e][est.jumpCnt[e] - 1U]) > kEdgeJumpConsistentM) {
+                est.jumpCnt[e] = 0U;
+            }
+            if (est.jumpCnt[e] < kEdgeJumpConfirm) {
+                est.jumpBuf[e][est.jumpCnt[e]++] = meas;
+            }
+            if (est.jumpCnt[e] < kEdgeJumpConfirm) {
+                // Reject 1..3 out-of-range/triangle-violating spikes completely
+                est.uwb_jump_streak = static_cast<uint8_t>(est.jumpCnt[e]);
+                continue;
+            }
+            float sum = 0.0f;
+            for (uint8_t k = 0U; k < kEdgeJumpConfirm; ++k) {
+                sum += est.jumpBuf[e][k];
+            }
+            dUse = sum * (1.0f / static_cast<float>(kEdgeJumpConfirm));
+            est.jumpCnt[e] = 0U;
+            est.uwb_jump_streak = 0U;
+        } else {
+            est.jumpCnt[e] = 0U;
+            est.uwb_jump_streak = 0U;
+        }
+
+        const float corr = 0.5f * kEdgeFuseGain * (dUse - l) / l;
+        est.pN[a] += corr * dN;
+        est.pE[a] += corr * dE;
+        est.pN[b] -= corr * dN;
+        est.pE[b] -= corr * dE;
+
+        est.lastAcceptedM[e] = dUse;
+        est.edgeAccepted[e] = true;
+        est.lastEdgeMs[e] = now_ms;
+    }
+
+    // Freshness check: all 3 edges must be accepted and fresh within kEdgeMaxAgeMs
+    bool allFresh = true;
+    bool anyTooClose = false;
+    bool allClear = true;
+    for (int e = 0; e < 3; ++e) {
+        if (!est.edgeAccepted[e]) {
+            allFresh = false;
+            allClear = false;
+            continue;
+        }
+        if (now_ms != 0U && (now_ms - est.lastEdgeMs[e] > kEdgeMaxAgeMs)) {
+            allFresh = false;
+        }
+        const float estLen = hypotf(est.pN[kEdgeA[e]] - est.pN[kEdgeB[e]],
+                                    est.pE[kEdgeA[e]] - est.pE[kEdgeB[e]]);
+        if (est.lastAcceptedM[e] <= kStopSepM || estLen < kStopSepM) {
+            anyTooClose = true;
+        }
+        if (est.lastAcceptedM[e] <= kStopSepM + 0.08f || estLen <= kStopSepM + 0.08f) {
+            allClear = false;
+        }
+    }
+    est.uwb_tri_valid = allFresh;
+    if (anyTooClose) {
+        est.stopTooClose = true;
+    } else if (allClear) {
+        est.stopTooClose = false;
+    }
+
+    // CW chirality guard (C=0 front, A=1 right-rear, B=2 left-rear -> cross > 0 in NED)
+    const float cross = (est.pN[1] - est.pN[0]) * (est.pE[2] - est.pE[0]) -
+                        (est.pE[1] - est.pE[0]) * (est.pN[2] - est.pN[0]);
+    if (est.uwb_tri_valid && cross <= 0.05f &&
+        triangleInequalityOk(est.lastAcceptedM[0], est.lastAcceptedM[1], est.lastAcceptedM[2], 0.05f)) {
+        const float cN = (est.pN[0] + est.pN[1] + est.pN[2]) / 3.0f;
+        const float cE = (est.pE[0] + est.pE[1] + est.pE[2]) / 3.0f;
+        const float phi = atan2f(est.pE[0] - cE, est.pN[0] - cN);
+        const float dAB = est.lastAcceptedM[0];
+        const float dAC = est.lastAcceptedM[1];
+        const float dBC = est.lastAcceptedM[2];
+        const float cosC = clampf(
+            (dAC * dAC + dBC * dBC - dAB * dAB) / (2.0f * dAC * dBC),
+            -0.98f, 0.98f);
+        const float gamma = acosf(cosC);
+        constexpr float kPi = 3.14159265f;
+        const float thetaA = kPi - 0.5f * gamma;
+        const float thetaB = -kPi + 0.5f * gamma;
+        const float uN[3] = { 0.0f, dAC * cosf(thetaA), dBC * cosf(thetaB) };
+        const float uE[3] = { 0.0f, dAC * sinf(thetaA), dBC * sinf(thetaB) };
+        const float ucN = (uN[0] + uN[1] + uN[2]) / 3.0f;
+        const float ucE = (uE[0] + uE[1] + uE[2]) / 3.0f;
+        const float cp = cosf(phi);
+        const float sp = sinf(phi);
+        for (int i = 0; i < 3; ++i) {
+            const float n0 = uN[i] - ucN;
+            const float e0 = uE[i] - ucE;
+            est.pN[i] = cN + (n0 * cp - e0 * sp);
+            est.pE[i] = cE + (n0 * sp + e0 * cp);
+        }
     }
 }
 
 // ============================================================================
-// 3. Symmetric 4-Term Superposition + Slung-Load Feedforward + Height Consensus
+// 3. Decoupled Ground-Centroid + Discrete Chord FF + LPF Feedback + Common Limit
 // ============================================================================
 
 struct VrbNodeOut {
-    float vx_n = 0.0f;      // NED velocity North (m/s)
-    float vy_e = 0.0f;      // NED velocity East (m/s)
-    float vz_d = 0.0f;      // NED velocity Down (m/s, negative = climb)
-    float afx_n = 0.0f;     // NED accel feedforward North (m/s^2)
-    float afy_e = 0.0f;     // NED accel feedforward East (m/s^2)
-    float afz_d = 0.0f;     // NED accel feedforward Down (m/s^2)
-    float theta_rad = 0.0f; // Current nominal tether half-angle from vertical (rad)
-    float hover_fz_n = 0.0f;// Vertical static weight share mg/3 (N, for hover thrust offset)
+    float vx_n = 0.0f;       // NED velocity North (m/s)
+    float vy_e = 0.0f;       // NED velocity East (m/s)
+    float vz_d = 0.0f;       // NED velocity Down (m/s, negative = climb)
+    float afx_n = 0.0f;      // Always 0 in velocity-only smooth mode (kept for telemetry ABI)
+    float afy_e = 0.0f;
+    float afz_d = 0.0f;
+    float yaw_rate_rads = 0.0f; // Coordinated rigid-body yaw rate (+CW rad/s)
+    float theta_rad = 0.0f;  // Tether half-angle when loaded, otherwise orbit angle (rad)
+    float hover_fz_n = 0.0f; // Vertical static weight share mg/3 (N)
 };
 
 inline VrbNodeOut computeNodeCommand(int selfIdx,
-                                     const VrbTriEst& est,
+                                     VrbTriEst& est,
                                      const float vx_meas_n[3],
                                      const float vy_meas_e[3],
                                      const bool vel_valid[3],
@@ -291,19 +483,23 @@ inline VrbNodeOut computeNodeCommand(int selfIdx,
                                      const bool z_valid[3],
                                      float v_fleet_n,
                                      float v_fleet_e,
-                                     float a_fleet_n,
-                                     float a_fleet_e,
+                                     float theta_orbit,
                                      float omega_orbit,
-                                     float alpha_orbit,
+                                     float g_ref_n,
+                                     float g_ref_e,
                                      float target_L_m,
                                      float dL_dt_ms,
                                      float target_z_m,
                                      bool slung_load_en,
                                      float payload_mass_kg,
                                      float tether_len_m,
-                                     float drone_mass_kg) {
+                                     float drone_mass_kg,
+                                     float dt_s,
+                                     const float* yaw_delta_rad = nullptr,
+                                     const bool* yaw_valid = nullptr) {
     VrbNodeOut out{};
     if (selfIdx < 0 || selfIdx > 2) return out;
+    const float dt = clampf(dt_s, 0.005f, 0.10f);
 
     // 1) Common-plane LiDAR height consensus (target z* + neighbor difference damping)
     const float zSelf = z_valid[selfIdx] && isfinite(z_corr_m[selfIdx]) ? z_corr_m[selfIdx] : target_z_m;
@@ -319,101 +515,205 @@ inline VrbNodeOut computeNodeCommand(int selfIdx,
     }
     out.vz_d = -vzUp;
 
-    // Unit outward radial vector from centroid
-    const float rN = est.pN[selfIdx];
-    const float rE = est.pE[selfIdx];
-    const float rNorm = sqrtf(rN * rN + rE * rE);
-    const float uRN = (rNorm > 0.10f) ? (rN / rNorm) : kNomDirN[selfIdx];
-    const float uRE = (rNorm > 0.10f) ? (rE / rNorm) : kNomDirE[selfIdx];
+    // 2) Safety veto: never blindly orbit when any UWB edge is stale/missing or inside stop boundary
+    const bool motionAllowed = est.uwb_tri_valid && !est.stopTooClose;
+    const float omegaEff = motionAllowed ? omega_orbit : 0.0f;
+    const float vFleetNEff = motionAllowed ? v_fleet_n : 0.0f;
+    const float vFleetEEff = motionAllowed ? v_fleet_e : 0.0f;
+    const float dLEff = motionAllowed ? dL_dt_ms : 0.0f;
 
-    // 2) Term 1: Fleet translation velocity + acceleration feedforward
-    float vN = v_fleet_n;
-    float vE = v_fleet_e;
-    float aN = a_fleet_n;
-    float aE = a_fleet_e;
-
-    // 3) Term 2: Fixed-heading orbit tangential velocity + centripetal/tangential accel FF
-    //    In NED (+N, +E, +D), +omega is clockwise viewed from above: omega x r = (-omega*rE, +omega*rN)
-    vN += -omega_orbit * rE;
-    vE +=  omega_orbit * rN;
-    aN += -(omega_orbit * omega_orbit) * rN - alpha_orbit * rE;
-    aE += -(omega_orbit * omega_orbit) * rE + alpha_orbit * rN;
-
-    // 4) Term 3: Synchronized radial scaling velocity (dR/dt = dL/dt / sqrt(3))
-    const float vScale = dL_dt_ms / kSqrt3;
-    vN += vScale * uRN;
-    vE += vScale * uRE;
-
-    // 5) Term 4: Leaderless symmetric UWB spring-damper rigidity correction
-    float vCorrN = 0.0f;
-    float vCorrE = 0.0f;
-    if (est.uwb_tri_valid) {
-        for (int j = 0; j < 3; ++j) {
-            if (j == selfIdx) continue;
-            const float dN = est.pN[j] - rN;
-            const float dE = est.pE[j] - rE;
-            const float d = sqrtf(dN * dN + dE * dE);
-            if (d < 0.20f) continue;
-            const float uN = dN / d;
-            const float uE = dE / d;
-            const float err = d - target_L_m;
-            float errEff = 0.0f;
-            if (err > kEdgeDeadbandM) errEff = err - kEdgeDeadbandM;
-            else if (err < -kEdgeDeadbandM) errEff = err + kEdgeDeadbandM;
-
-            float vRelProj = 0.0f;
-            if (vel_valid[selfIdx] && vel_valid[j] &&
-                isfinite(vx_meas_n[selfIdx]) && isfinite(vy_meas_e[selfIdx]) &&
-                isfinite(vx_meas_n[j]) && isfinite(vy_meas_e[j])) {
-                vRelProj = (vx_meas_n[j] - vx_meas_n[selfIdx]) * uN +
-                           (vy_meas_e[j] - vy_meas_e[selfIdx]) * uE;
-            }
-            const float pull = kSpringKp * errEff + kSpringKd * vRelProj;
-            vCorrN += pull * uN;
-            vCorrE += pull * uE;
-        }
-        const float cNorm = sqrtf(vCorrN * vCorrN + vCorrE * vCorrE);
-        if (cNorm > kSpringVMax && cNorm > 1e-6f) {
-            const float s = kSpringVMax / cNorm;
-            vCorrN *= s;
-            vCorrE *= s;
+    // 3) Ground centroid & mean measured velocity
+    const float cN = (est.pN[0] + est.pN[1] + est.pN[2]) / 3.0f;
+    const float cE = (est.pE[0] + est.pE[1] + est.pE[2]) / 3.0f;
+    float vBarN = 0.0f, vBarE = 0.0f;
+    int vCnt = 0;
+    for (int i = 0; i < 3; ++i) {
+        if (vel_valid[i] && isfinite(vx_meas_n[i]) && isfinite(vy_meas_e[i])) {
+            vBarN += vx_meas_n[i];
+            vBarE += vy_meas_e[i];
+            ++vCnt;
         }
     }
-    vN += vCorrN;
-    vE += vCorrE;
+    if (vCnt > 0) {
+        vBarN /= static_cast<float>(vCnt);
+        vBarE /= static_cast<float>(vCnt);
+    }
 
-    // 6) Cooperative 3-tether slung-load outward radial tilt feedforward
+    // 4) Common ground-centroid lock (pulls fleet smoothly back to g_ref when stick released)
+    //    If UWB triangle is invalid/stale, freeze centroid & shape commands to 0 (safe hold).
+    const float u0N = est.uwb_tri_valid
+                          ? (vFleetNEff + kCenterKp * (g_ref_n - cN) + kCenterKd * (vFleetNEff - vBarN))
+                          : 0.0f;
+    const float u0E = est.uwb_tri_valid
+                          ? (vFleetEEff + kCenterKp * (g_ref_e - cE) + kCenterKd * (vFleetEEff - vBarE))
+                          : 0.0f;
+
+    // 5) Equal-triangle vertex targets, discrete chord feedforward & anti-chatter shape lock
+    const float RNow = clampf(target_L_m, kLMin, kLMax) / kSqrt3;
+    const float RNext = clampf(target_L_m + dLEff * dt, kLMin, kLMax) / kSqrt3;
+    const float c0 = cosf(theta_orbit);
+    const float s0 = sinf(theta_orbit);
+    const float c1 = cosf(theta_orbit + omegaEff * dt);
+    const float s1 = sinf(theta_orbit + omegaEff * dt);
+
+    float ffN[3] = {0.0f, 0.0f, 0.0f};
+    float ffE[3] = {0.0f, 0.0f, 0.0f};
+    float posErrN[3] = {0.0f, 0.0f, 0.0f};
+    float posErrE[3] = {0.0f, 0.0f, 0.0f};
+    float maxPosErr = 0.0f;
+    float maxEdgeErr = 0.0f;
+    for (int e = 0; e < 3; ++e) {
+        if (est.edgeAccepted[e]) {
+            const float ee = fabsf(est.lastAcceptedM[e] - target_L_m);
+            if (ee > maxEdgeErr) maxEdgeErr = ee;
+        }
+    }
+
+    for (int i = 0; i < 3; ++i) {
+        const float d0N = RNow * kNomDirN[i];
+        const float d0E = RNow * kNomDirE[i];
+        const float d1N = RNext * kNomDirN[i];
+        const float d1E = RNext * kNomDirE[i];
+
+        // CW rotation in NED (+N, +E): rot(n, e, a) = (n*cos(a) - e*sin(a), n*sin(a) + e*cos(a))
+        const float qN = d0N * c0 - d0E * s0;
+        const float qE = d0N * s0 + d0E * c0;
+        const float qNextN = d1N * c1 - d1E * s1;
+        const float qNextE = d1N * s1 + d1E * c1;
+
+        ffN[i] = motionAllowed ? ((qNextN - qN) / dt) : 0.0f;
+        ffE[i] = motionAllowed ? ((qNextE - qE) / dt) : 0.0f;
+        posErrN[i] = qN - (est.pN[i] - cN);
+        posErrE[i] = qE - (est.pE[i] - cE);
+        const float pe = hypotf(posErrN[i], posErrE[i]);
+        if (pe > maxPosErr) maxPosErr = pe;
+    }
+
+    const bool moving = (fabsf(omegaEff) > 0.005f) ||
+                        (hypotf(vFleetNEff, vFleetEEff) > 0.02f) ||
+                        (fabsf(dLEff) > 0.005f);
+    if (moving || est.stopTooClose) {
+        est.shapeLocked = false;
+    } else if (!est.shapeLocked && maxPosErr < kTriReleaseErrM && maxEdgeErr < kEdgeReleaseErrM) {
+        est.shapeLocked = true;
+    } else if (est.shapeLocked && (maxPosErr > kTriEngageErrM || maxEdgeErr > kEdgeEngageErrM)) {
+        est.shapeLocked = false;
+    }
+    const float shapeScale = (!est.uwb_tri_valid || est.shapeLocked || !est.initialized) ? 0.0f : 1.0f;
+
+    float fbN[3] = {0.0f, 0.0f, 0.0f};
+    float fbE[3] = {0.0f, 0.0f, 0.0f};
+    float avgFbN = 0.0f, avgFbE = 0.0f;
+    for (int i = 0; i < 3; ++i) {
+        float velErrN = 0.0f, velErrE = 0.0f;
+        if (vel_valid[i] && isfinite(vx_meas_n[i]) && isfinite(vy_meas_e[i])) {
+            velErrN = ffN[i] - (vx_meas_n[i] - vBarN);
+            velErrE = ffE[i] - (vy_meas_e[i] - vBarE);
+        }
+        fbN[i] = shapeScale * (kShapeKp * posErrN[i] + kShapeKd * velErrN);
+        fbE[i] = shapeScale * (kShapeKp * posErrE[i] + kShapeKd * velErrE);
+    }
+
+    // Direct zero-mean UWB pairwise edge separation spring (UWB-primary anti-shrink):
+    // pushes pair apart strongly whenever filtered UWB distance < target_L_m, even if
+    // optical flow carries a steady drift bias (like B#41's 0.15 m/s flow-vs-EKF bias).
+    if (est.initialized && !est.shapeLocked) {
+        for (int e = 0; e < 3; ++e) {
+            if (!est.edgeAccepted[e]) continue;
+            // When triangle is invalid (stale edge), only allow anti-shrink separation on fresh edges
+            if (!est.uwb_tri_valid && !est.stopTooClose) continue;
+            const int a = kEdgeA[e];
+            const int b = kEdgeB[e];
+            const float dN = est.pN[a] - est.pN[b];
+            const float dE = est.pE[a] - est.pE[b];
+            const float l = hypotf(dN, dE);
+            if (l < 0.15f) continue;
+            const float errL = est.lastAcceptedM[e] - target_L_m;
+            if (!est.uwb_tri_valid && errL >= 0.0f) continue;
+            const float kEdge = (errL < 0.0f) ? kUwbShrinkKp : kUwbDirectKp;
+            const float pushMag = -0.5f * kEdge * errL; // >0 pushes a away from b
+            const float uN = dN / l;
+            const float uE = dE / l;
+            fbN[a] += pushMag * uN;
+            fbE[a] += pushMag * uE;
+            fbN[b] -= pushMag * uN;
+            fbE[b] -= pushMag * uE;
+        }
+    }
+
+    for (int i = 0; i < 3; ++i) {
+        avgFbN += fbN[i];
+        avgFbE += fbE[i];
+    }
+    avgFbN /= 3.0f;
+    avgFbE /= 3.0f;
+
+    // 6) LPF observer feedback ONLY (preserve exact discrete chord FF), then common proportional speed/slew caps
+    const float alpha = 1.0f - expf(-dt / kFbSmoothTauS);
+    float targetN[3] = {0.0f, 0.0f, 0.0f};
+    float targetE[3] = {0.0f, 0.0f, 0.0f};
+    float maxSpd = 0.0f;
+    for (int i = 0; i < 3; ++i) {
+        const float relN = fbN[i] - avgFbN;
+        const float relE = fbE[i] - avgFbE;
+        const float corrN = u0N + relN;
+        const float corrE = u0E + relE;
+        est.fbFiltN[i] += alpha * (corrN - est.fbFiltN[i]);
+        est.fbFiltE[i] += alpha * (corrE - est.fbFiltE[i]);
+        targetN[i] = ffN[i] + est.fbFiltN[i];
+        targetE[i] = ffE[i] + est.fbFiltE[i];
+        const float spd = hypotf(targetN[i], targetE[i]);
+        if (spd > maxSpd) maxSpd = spd;
+    }
+
+    const float speedScale = (maxSpd > kVelXyMax && maxSpd > 1e-6f) ? (kVelXyMax / maxSpd) : 1.0f;
+    float dN[3] = {0.0f, 0.0f, 0.0f};
+    float dE[3] = {0.0f, 0.0f, 0.0f};
+    float maxDelta = 0.0f;
+    for (int i = 0; i < 3; ++i) {
+        dN[i] = targetN[i] * speedScale - est.lastCmdN[i];
+        dE[i] = targetE[i] * speedScale - est.lastCmdE[i];
+        const float dl = hypotf(dN[i], dE[i]);
+        if (dl > maxDelta) maxDelta = dl;
+    }
+    const float maxStep = kVelSlewMax * dt;
+    const float slewScale = (maxDelta > maxStep && maxDelta > 1e-6f) ? (maxStep / maxDelta) : 1.0f;
+    for (int i = 0; i < 3; ++i) {
+        est.lastCmdN[i] += dN[i] * slewScale;
+        est.lastCmdE[i] += dE[i] * slewScale;
+    }
+
+    // 7) Slung-load metadata (no raw accel spikes injected into velocity-only mode)
+    out.theta_rad = theta_orbit;
     if (slung_load_en && payload_mass_kg > 0.01f && tether_len_m > 0.30f && drone_mass_kg > 0.10f) {
-        const float R = target_L_m / kSqrt3;
-        const float sinT = clampf(R / tether_len_m, 0.0f, kSinThetaMax);
-        const float cosT = sqrtf(fmaxf(0.10f, 1.0f - sinT * sinT));
-        const float tanT = sinT / cosT;
+        const float sinT = clampf(RNow / tether_len_m, 0.0f, kSinThetaMax);
         out.theta_rad = asinf(sinT);
         out.hover_fz_n = (payload_mass_kg * kGravity) / 3.0f;
-        const float aRadFF = (payload_mass_kg / (3.0f * drone_mass_kg)) * kGravity * tanT;
-        aN += aRadFF * uRN;
-        aE += aRadFF * uRE;
     }
 
-    // 7) Final safety clamps
-    const float vNorm = sqrtf(vN * vN + vE * vE);
-    if (vNorm > kVelXyMax && vNorm > 1e-6f) {
-        const float s = kVelXyMax / vNorm;
-        vN *= s;
-        vE *= s;
-    }
-    const float aNorm = sqrtf(aN * aN + aE * aE);
-    if (aNorm > kAccXyMax && aNorm > 1e-6f) {
-        const float s = kAccXyMax / aNorm;
-        aN *= s;
-        aE *= s;
-    }
-
-    out.vx_n = vN;
-    out.vy_e = vE;
-    out.afx_n = aN;
-    out.afy_e = aE;
+    out.vx_n = est.lastCmdN[selfIdx];
+    out.vy_e = est.lastCmdE[selfIdx];
+    out.afx_n = 0.0f;
+    out.afy_e = 0.0f;
     out.afz_d = 0.0f;
+
+    if (!motionAllowed) {
+        out.yaw_rate_rads = 0.0f;
+    } else {
+        float psiTarget = theta_orbit;
+        // A (1) and B (2) actively follow C's (0) live heading when fresh; fallback to theta_orbit
+        if (selfIdx != 0 && yaw_delta_rad != nullptr && yaw_valid != nullptr &&
+            yaw_valid[0] && isfinite(yaw_delta_rad[0])) {
+            psiTarget = yaw_delta_rad[0];
+        }
+        float yawRate = omegaEff;
+        if (yaw_delta_rad != nullptr && yaw_valid != nullptr &&
+            yaw_valid[selfIdx] && isfinite(yaw_delta_rad[selfIdx])) {
+            const float yawErr = wrapPi(psiTarget - yaw_delta_rad[selfIdx]);
+            yawRate = omegaEff + kYawFollowKp * yawErr;
+        }
+        out.yaw_rate_rads = clampf(yawRate, -kYawRateMax, kYawRateMax);
+    }
     return out;
 }
 

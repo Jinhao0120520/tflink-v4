@@ -65,7 +65,8 @@ class RangeFilter {
     static constexpr uint32_t kMaxGapMs = 1500;
     static constexpr float kHoldBandM = 0.025f;  // +-2.5 cm hold deadband when stationary
     static constexpr float kBreakBandM = 0.045f; // 4.5 cm break-out threshold to follow real motion
-    Sample window_[5]{}, candidates_[2]{};
+    static constexpr unsigned kJumpConfirmCount = 4U;
+    Sample window_[5]{}, candidates_[kJumpConfirmCount]{};
     unsigned count_ = 0, candidateCount_ = 0;
     bool tracking_ = false;
     uint32_t filterMs_ = 0;
@@ -104,16 +105,19 @@ public:
                     candidateCount_ = 0;
                     return "jump";
                 }
-                if (candidateCount_ && !plausible(candidates_[candidateCount_ - 1U], sample)) {
+                if (candidateCount_ &&
+                    (!plausible(candidates_[candidateCount_ - 1U], sample) ||
+                     std::fabs(sample.d - candidates_[candidateCount_ - 1U].d) > 0.18f)) {
                     candidateCount_ = 0;
                 }
-                if (candidateCount_ < 2U) {
+                if (candidateCount_ < kJumpConfirmCount) {
                     candidates_[candidateCount_++] = sample;
                     return "jump";
                 }
-                window_[0] = candidates_[0];
-                window_[1] = candidates_[1];
-                count_ = 2;
+                for (unsigned i = 0; i < kJumpConfirmCount; ++i) {
+                    window_[i] = candidates_[i];
+                }
+                count_ = kJumpConfirmCount;
                 tracking_ = false;
             }
         }
@@ -1032,7 +1036,7 @@ inline void begin(uint16_t initial_antenna_delay = DEFAULT_ANTENNA_DELAY,
     detail::g_snap.antenna_delay = detail::antennaDelay;
     detail::g_snapQueue = xQueueCreate(1, sizeof(UwbP2pSnapshot));
     detail::g_delayQueue = xQueueCreate(4, sizeof(uint16_t));
-    xTaskCreatePinnedToCore(detail::uwbTask, "E-uwb-p2p", 8192, nullptr, 1, &detail::g_taskHandle, 1);
+    xTaskCreatePinnedToCore(detail::uwbTask, "E-uwb-p2p", 8192, nullptr, 1, &detail::g_taskHandle, 0);
 }
 
 inline bool getSnapshot(UwbP2pSnapshot& out) {

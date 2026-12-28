@@ -438,6 +438,9 @@ CameraFlowResult CameraOpticalFlow::matchPair(const uint8_t *ref,
     uint8_t tile_x[kMaxFeatures]{}, tile_y[kMaxFeatures]{};
     auto searchGrid = [&](bool offset) {
         const unsigned limit = offset ? 16U : kMaxFeatures;
+        const uint16_t tex_gate = (offset && cfg.texture_gate > 1U)
+                                      ? static_cast<uint16_t>(cfg.texture_gate - 1U)
+                                      : cfg.texture_gate;
         for (int gy = 0; gy < cfg.grid_y + int(offset) && feature_count < limit; ++gy) {
             for (int gx = 0; gx < cfg.grid_x + int(offset) && feature_count < limit; ++gx) {
                 const int shift_x = offset ? usable_x / (2 * cfg.grid_x) : 0;
@@ -471,7 +474,7 @@ CameraFlowResult CameraOpticalFlow::matchPair(const uint8_t *ref,
                     }
                 }
                 const uint8_t *old_tile = ref + static_cast<size_t>(y) * work_width_ + x;
-                if (strongest_texture < cfg.texture_gate) continue;
+                if (strongest_texture < tex_gate) continue;
 
                 int base_x = 0;
                 int base_y = 0;
@@ -767,8 +770,24 @@ CameraFlowResult CameraOpticalFlow::matchPair(const uint8_t *ref,
             result.mean_uniqueness = unique_sum / inliers;
             result.boundary_fraction = feature_count == 0 ? 0.0f :
                 static_cast<float>(boundary_matches) / feature_count;
-            const float score = 255.0f * coverage * consensus *
-                                (0.55f + 0.45f * unique_score);
+            float score = 255.0f * coverage * consensus *
+                          (0.55f + 0.45f * unique_score);
+            // High-altitude (>1.1 m) dim/vibrating floors can leave 4..7 geometrically
+            // clean consensus inliers whose raw coverage score (34..49) sits just under
+            // ArduPilot EKF3's Q>=50 gate. Gently lift verified sparse consensus frames
+            // above 50 without masking bad geometry, low uniqueness, or high residual.
+            const bool clean_sparse_flow =
+                (inliers >= 4U) &&
+                (consensus >= 0.80f) &&
+                (result.geo_residual_px < 0.85f) &&
+                (result.mean_uniqueness >= 0.020f) &&
+                (result.boundary_fraction < 0.45f) &&
+                (result.centroid_spread_px >= 14.0f) &&
+                (result.geometry_isotropy >= 0.12f);
+            if (clean_sparse_flow && score < 55.0f) {
+                const float floor_score = fminf(72.0f, 52.0f + static_cast<float>(inliers - 4U) * 5.0f);
+                if (score < floor_score) score = floor_score;
+            }
             result.quality = static_cast<uint8_t>(
                 fmaxf(0.0f, fminf(255.0f, score)));
             result.valid = result.quality >= 30;
