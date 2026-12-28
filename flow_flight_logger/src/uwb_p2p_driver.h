@@ -58,42 +58,39 @@ constexpr unsigned DATA = 13;
 constexpr uint32_t NO_RANGE = UINT32_MAX;
 constexpr int16_t NO_POWER_I16 = -32768; // 0x8000
 
-// 5-pt median + stationary-aware 1D CV Kalman + hysteresis deadband latch (DeltaP NLOS guard)
+// 3-Stage Zero-Kalman Huber Robust Range Filter (v5.3):
+// 1) Bounds + un-inflated DeltaP NLOS gate
+// 2) Physical rate limiter + 3-sample fast re-lock
+// 3) 3-point sliding median + Huber-weighted fixed-gain smoother (zero covariance collapse, zero stationary lock)
 class RangeFilter {
-    struct Sample { float d, variance; uint32_t ms; };
+    struct Sample { float d; uint32_t ms; };
     static constexpr float kMaxSpeed = 2.5f;
-    static constexpr uint32_t kMaxGapMs = 1500;
-    static constexpr float kHoldBandM = 0.025f;  // +-2.5 cm hold deadband when stationary
-    static constexpr float kBreakBandM = 0.045f; // 4.5 cm break-out threshold to follow real motion
-    static constexpr unsigned kJumpConfirmCount = 4U;
-    Sample window_[5]{}, candidates_[kJumpConfirmCount]{};
-    unsigned count_ = 0, candidateCount_ = 0;
-    bool tracking_ = false;
-    uint32_t filterMs_ = 0;
-    float d_ = 0.0f, v_ = 0.0f, p00_ = 0.0f, p01_ = 0.0f, p11_ = 0.0f;
-    bool hasHeld_ = false;
-    bool holdLocked_ = false;
-    float heldD_ = 0.0f;
-    float prevCand_ = 0.0f;
-    uint8_t moveStreak_ = 0;
-    uint8_t stillStreak_ = 0;
+    static constexpr uint32_t kMaxGapMs = 1500U;
+    static constexpr float kHuberDeltaM = 0.15f;
+    static constexpr unsigned kJumpConfirmCount = 3U;
+    Sample window_[3]{}, candidates_[kJumpConfirmCount]{};
+    unsigned count_ = 0U, candidateCount_ = 0U;
+    bool hasFilt_ = false;
+    float d_ = 0.0f;
+    uint32_t lastOutMs_ = 0U;
+    int8_t prevSign_ = 0;
+    uint8_t moveStreak_ = 0U;
 
     static bool plausible(const Sample& prev, const Sample& next) {
         const uint32_t dt = next.ms - prev.ms;
-        return dt > 0 && dt <= kMaxGapMs &&
-               std::fabs(next.d - prev.d) <= 0.20f + kMaxSpeed * (static_cast<float>(dt) * 0.001f);
+        return dt > 0U && dt <= kMaxGapMs &&
+               std::fabs(next.d - prev.d) <= 0.25f + kMaxSpeed * (static_cast<float>(dt) * 0.001f);
     }
 
 public:
     const char* update(float metres, float deltaDb, uint32_t ms, float& filtered, float& speed) {
         if (!std::isfinite(metres) || metres <= 0.02f || metres >= 80.0f ||
             !std::isfinite(deltaDb) || deltaDb >= 13.5f) {
-            candidateCount_ = 0;
+            candidateCount_ = 0U;
             if (!std::isfinite(deltaDb)) return "rf_invalid";
             return deltaDb >= 13.5f ? "nlos" : "range_invalid";
         }
-        const float sigma = (deltaDb < 6.0f) ? 0.04f : ((deltaDb < 10.0f) ? 0.10f : 0.16f);
-        const Sample sample{metres, sigma * sigma, ms};
+        const Sample sample{metres, ms};
         if (count_ > 0U) {
             const Sample& last = window_[count_ - 1U];
             const uint32_t elapsed = ms - last.ms;
@@ -101,129 +98,73 @@ public:
             if (elapsed > kMaxGapMs) {
                 *this = RangeFilter{};
             } else if (!plausible(last, sample)) {
-                if (deltaDb >= 10.0f) {
-                    candidateCount_ = 0;
+                if (deltaDb >= 10.5f) {
+                    candidateCount_ = 0U;
                     return "jump";
                 }
-                if (candidateCount_ &&
+                if (candidateCount_ > 0U &&
                     (!plausible(candidates_[candidateCount_ - 1U], sample) ||
-                     std::fabs(sample.d - candidates_[candidateCount_ - 1U].d) > 0.18f)) {
-                    candidateCount_ = 0;
+                     std::fabs(sample.d - candidates_[candidateCount_ - 1U].d) > 0.22f)) {
+                    candidateCount_ = 0U;
                 }
                 if (candidateCount_ < kJumpConfirmCount) {
                     candidates_[candidateCount_++] = sample;
                     return "jump";
                 }
-                for (unsigned i = 0; i < kJumpConfirmCount; ++i) {
+                for (unsigned i = 0U; i < kJumpConfirmCount; ++i) {
                     window_[i] = candidates_[i];
                 }
                 count_ = kJumpConfirmCount;
-                tracking_ = false;
+                hasFilt_ = false;
+                moveStreak_ = 0U;
+                prevSign_ = 0;
             }
         }
-        candidateCount_ = 0;
-        if (count_ == 5U) {
-            for (unsigned i = 0; i < 4U; ++i) window_[i] = window_[i + 1U];
-            count_ = 4;
+        candidateCount_ = 0U;
+        if (count_ == 3U) {
+            window_[0] = window_[1];
+            window_[1] = window_[2];
+            count_ = 2U;
         }
         window_[count_++] = sample;
-        if (count_ < 5U) return "warming";
+        if (count_ < 3U) return "warming";
 
-        // 5-element insertion sort for robust multipath median rejection
-        float vals[5] = {window_[0].d, window_[1].d, window_[2].d, window_[3].d, window_[4].d};
-        for (unsigned i = 1; i < 5U; ++i) {
-            const float key = vals[i];
-            int j = static_cast<int>(i) - 1;
-            while (j >= 0 && vals[j] > key) {
-                vals[j + 1] = vals[j];
-                --j;
-            }
-            vals[j + 1] = key;
+        // 3-element median cuts lag in half vs 5-point median while rejecting single-shot multipath spikes
+        float a = window_[0].d, b = window_[1].d, c = window_[2].d;
+        if (a > b) { const float t = a; a = b; b = t; }
+        if (b > c) { const float t = b; b = c; c = t; }
+        if (a > b) { b = a; }
+        const float med3 = b;
+
+        if (!hasFilt_) {
+            d_ = med3;
+            hasFilt_ = true;
+            lastOutMs_ = ms;
+            prevSign_ = 0;
+            moveStreak_ = 0U;
+            filtered = d_;
+            speed = 0.0f;
+            return nullptr;
         }
-        const float z = vals[2];
-        const uint32_t midMs = window_[2].ms;
-        float r = window_[0].variance;
-        for (unsigned i = 1; i < 5U; ++i) r = std::fmax(r, window_[i].variance);
 
-        bool stationary = false;
-        if (!tracking_) {
-            tracking_ = true;
-            d_ = z;
-            v_ = 0.0f;
-            p00_ = r;
-            p01_ = 0.0f;
-            p11_ = 0.25f;
-            stationary = true;
+        const float r = med3 - d_;
+        const bool bigMove = (std::fabs(r) > kHuberDeltaM);
+        if (bigMove && ((r > 0.0f && prevSign_ > 0) || (r < 0.0f && prevSign_ < 0))) {
+            if (moveStreak_ < 10U) ++moveStreak_;
         } else {
-            const float dt = static_cast<float>(midMs - filterMs_) * 0.001f;
-            const float h = 0.5f * dt * dt;
-            const float predicted = d_ + dt * v_;
-            const float residual = z - predicted;
-            const float projectedVar = p00_ + 2.0f * dt * p01_ + dt * dt * p11_;
-            if (std::fabs(residual) > 0.18f && residual * residual > 9.0f * (projectedVar + r)) {
-                p11_ = std::fmax(p11_, 0.25f);
-            }
-            stationary = (std::fabs(residual) < 0.045f) && (std::fabs(v_) < 0.08f);
-            const float accelVar = stationary ? 0.00004f : 0.025f;
-            const float a00 = p00_ + 2.0f * dt * p01_ + dt * dt * p11_ + h * h * accelVar;
-            const float a01 = p01_ + dt * p11_ + h * dt * accelVar;
-            const float a11 = p11_ + dt * dt * accelVar;
-            const float invS = 1.0f / (a00 + r);
-            d_ = predicted + a00 * invS * residual;
-            v_ = std::fmax(-1.2f, std::fmin(1.2f, v_ + a01 * invS * residual));
-            p00_ = r * a00 * invS;
-            p01_ = r * a01 * invS;
-            p11_ = a11 - a01 * a01 * invS;
-            if (stationary) {
-                v_ *= 0.80f;
-            } else if ((z - d_) * v_ < -0.003f) {
-                v_ *= 0.40f;
-            }
+            moveStreak_ = 0U;
         }
-        filterMs_ = midMs;
-        // Omit velocity forward projection across 130 ms median lag to prevent stop overshoot
-        const float cand = std::fmax(0.0f, d_);
+        prevSign_ = (r > 0.02f) ? 1 : ((r < -0.02f) ? -1 : 0);
 
-        // Output hysteresis deadband latch: freeze micro-jitter while hovering, unlock on real motion
-        if (!hasHeld_) {
-            heldD_ = cand;
-            prevCand_ = cand;
-            hasHeld_ = true;
-            holdLocked_ = true;
-            moveStreak_ = 0;
-            stillStreak_ = 0;
-        } else if (holdLocked_) {
-            const float diff = std::fabs(cand - heldD_);
-            if (diff <= kHoldBandM) {
-                moveStreak_ = 0;
-            } else if (diff >= kBreakBandM) {
-                if (++moveStreak_ >= 2U) {
-                    holdLocked_ = false;
-                    heldD_ = cand;
-                    moveStreak_ = 0;
-                    stillStreak_ = 0;
-                }
-            } else {
-                if (++moveStreak_ >= 4U) {
-                    heldD_ += 0.25f * (cand - heldD_);
-                    moveStreak_ = 0;
-                }
-            }
-        } else {
-            heldD_ = cand;
-            if (std::fabs(v_) < 0.06f && std::fabs(cand - prevCand_) < 0.015f) {
-                if (++stillStreak_ >= 4U) {
-                    holdLocked_ = true;
-                    stillStreak_ = 0;
-                    moveStreak_ = 0;
-                }
-            } else {
-                stillStreak_ = 0;
-            }
-        }
-        prevCand_ = cand;
-        filtered = heldD_;
-        speed = holdLocked_ ? 0.0f : v_;
+        // Huber weight down-weights single-shot spikes; 2 consecutive same-sign moves unlock full tracking
+        const float w = (!bigMove || moveStreak_ >= 1U) ? 1.0f : (kHuberDeltaM / std::fabs(r));
+        const float baseAlpha = (deltaDb < 7.0f) ? 0.60f : ((deltaDb < 10.5f) ? 0.45f : 0.30f);
+        const float prev = d_;
+        d_ += (baseAlpha * w) * r;
+        const float dtS = (ms > lastOutMs_) ? (static_cast<float>(ms - lastOutMs_) * 0.001f) : 0.135f;
+        speed = (dtS > 0.02f && dtS < 1.5f) ? std::fmax(-kMaxSpeed, std::fmin(kMaxSpeed, (d_ - prev) / dtS)) : 0.0f;
+        lastOutMs_ = ms;
+        filtered = d_;
         return nullptr;
     }
 };
@@ -382,7 +323,8 @@ inline void checkRadio() {
     DW1000Ng::setAntennaDelay(antennaDelay);
     DW1000Ng::setPreambleDetectionTimeout(0);
     DW1000Ng::setSfdDetectionTimeout(SFD_TIMEOUT);
-    DW1000Ng::setReceiveFrameWaitTimeoutPeriod(WAIT_US);
+    // Continuous RX when idle (software receive() enforces timeoutMs); eliminates RXRFTO blind windows
+    DW1000Ng::setReceiveFrameWaitTimeoutPeriod(0);
     DW1000Ng::startReceive();
     chipReady = true;
     radioStage = ldeVerified ? "ready" : "leading_edge_unverified";
@@ -473,7 +415,12 @@ inline int16_t encodePower(float power) {
 inline void applyFilteredObservation(uint8_t peerNode, float rawM, float rxDbm, float fpDbm, uint32_t nowMs) {
     if (peerNode < 5 || peerNode > 7) return;
     const unsigned slot = static_cast<unsigned>(peerNode - 5);
-    const float deltaDb = (std::isfinite(rxDbm) && std::isfinite(fpDbm)) ? (rxDbm - fpDbm) : NAN;
+    // Undo DW1000Ng's 2.1667x slope inflation above -88 dBm (DW1000Ng.cpp:2152,2181) to stop close-range false NLOS
+    auto uninflateDbm = [](float p) -> float {
+        return (p > -88.0f) ? (-88.0f + (p + 88.0f) / 2.1667f) : p;
+    };
+    const float deltaDb = (std::isfinite(rxDbm) && std::isfinite(fpDbm))
+        ? (uninflateDbm(rxDbm) - uninflateDbm(fpDbm)) : NAN;
     g_snap.peer_raw_m[slot] = rawM;
     g_snap.peer_delta_db[slot] = deltaDb;
     g_snap.peer_raw_ms[slot] = nowMs;
@@ -1007,6 +954,7 @@ inline void uwbTask(void*) {
                                 applyFilteredObservation(targetNode, static_cast<float>(mm) * 0.001f, rxDbm, fpDbm, millis());
                             }
                         }
+                        DW1000Ng::forceTRxOff();
                         publishSnapshot();
                     }
                 }

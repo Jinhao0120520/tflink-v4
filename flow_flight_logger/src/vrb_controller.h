@@ -32,21 +32,23 @@ constexpr float kYawRateMax = 0.45f;       // rad/s (~26 deg/s) coordinated yaw 
 constexpr float kSinThetaMax = 0.6428f;    // sin(40 deg) hard ceiling (sweet spot 25..35 deg)
 constexpr float kCeilingZM = 1.95f;        // Indoor ceiling guard (m)
 
-// Decoupled ground-centroid & UWB-primary equal-triangle controller (v5.2)
-// UWB drives pairwise triangle separation directly (zero-mean); optical flow provides
-// inter-sample prediction, rotation phase, ground-center hold, and velocity damping.
+// Decoupled ground-centroid & Huber flow-aided UWB controller (v5.3)
+// Optical flow predicts 50 Hz vertex motion; UWB updates apply a Huber robust kernel
+// (zero covariance collapse, zero stale lockout). Anti-collision caps inward speed.
 constexpr float kCenterKp = 0.85f;         // (m/s) per m ground-centroid lock (auxiliary flow hold)
 constexpr float kCenterKd = 0.22f;         // damping on fleet mean velocity error
 constexpr float kShapeKp = 0.65f;          // (m/s) per m vertex phase/shape lock
 constexpr float kShapeKd = 0.25f;          // flow damping on relative velocity error
-constexpr float kUwbDirectKp = 1.15f;      // (m/s) per m direct UWB edge pull-in (d > L*)
-constexpr float kUwbShrinkKp = 1.65f;      // (m/s) per m direct UWB anti-shrink push-out (d < L*)
+constexpr float kUwbDirectKp = 0.55f;      // (m/s) per m gentle UWB edge pull-in (d > L*)
+constexpr float kUwbShrinkKp = 1.45f;      // (m/s) per m strong UWB anti-shrink push-out (d < L*)
 constexpr float kFbSmoothTauS = 0.12f;     // LPF tau on observer feedback only (orbit2)
-constexpr float kEdgeFuseGain = 0.80f;     // UWB-primary equal-and-opposite gain per fresh edge
-constexpr float kEdgeJumpGateM = 0.22f;    // single-edge outlier jump threshold (m)
-constexpr float kEdgeJumpConsistentM = 0.15f; // inter-sample consistency for 4-sample confirm (m)
-constexpr uint8_t kEdgeJumpConfirm = 4U;   // consecutive consistent samples required to accept a jump
-constexpr uint32_t kEdgeMaxAgeMs = 1500U;  // max age before triangle marked invalid
+constexpr float kEdgeFuseGain = 0.50f;     // Huber-weighted equal-and-opposite gain per fresh edge
+constexpr float kEdgeHuberDeltaM = 0.18f;  // Huber robust kernel scale on flow-vs-UWB residual (m)
+constexpr float kEdgeGlitchGateM = 0.65f;  // extreme single-packet glitch guard (m)
+constexpr float kEdgeJumpConsistentM = 0.25f; // inter-sample consistency for glitch confirm (m)
+constexpr uint8_t kEdgeJumpConfirm = 2U;   // consecutive consistent samples required to accept extreme jump
+constexpr uint32_t kEdgeMaxAgeMs = 750U;   // tightened max age before triangle marked invalid
+constexpr float kMaxInwardSpeedMs = 0.15f; // independent inward radial contraction speed cap (m/s)
 constexpr float kTriEngageErrM = 0.065f;   // unlock shape lock above 6.5 cm vertex error
 constexpr float kTriReleaseErrM = 0.030f;  // lock dead-still inside 3.0 cm vertex error
 constexpr float kEdgeEngageErrM = 0.040f;  // unlock if any accepted UWB edge deviates > 4.0 cm from L*
@@ -347,20 +349,11 @@ inline void updateTriangleEstimate(VrbTriEst& est,
         if (l < 0.15f) continue;
 
         const float meas = edge_m[e];
-        const bool bigJump = (fabsf(meas - l) > kEdgeJumpGateM);
+        const float r = meas - l;
+        const float absR = fabsf(r);
 
-        // Triangle inequality check against the other two accepted edges
-        const int o1 = (e == 0) ? 1 : 0;
-        const int o2 = (e == 2) ? 1 : 2;
-        bool triViol = false;
-        if (est.edgeAccepted[o1] && est.edgeAccepted[o2]) {
-            const float s1 = est.lastAcceptedM[o1];
-            const float s2 = est.lastAcceptedM[o2];
-            triViol = (meas >= s1 + s2 - 0.05f) || (meas <= fabsf(s1 - s2) + 0.05f);
-        }
-
-        float dUse = meas;
-        if (bigJump || triViol) {
+        // Extreme single-packet glitch guard (no hard triViol lockout so stale BC cannot reject real shrinking AB/AC)
+        if (absR > kEdgeGlitchGateM) {
             if (est.jumpCnt[e] > 0U &&
                 fabsf(meas - est.jumpBuf[e][est.jumpCnt[e] - 1U]) > kEdgeJumpConsistentM) {
                 est.jumpCnt[e] = 0U;
@@ -369,15 +362,9 @@ inline void updateTriangleEstimate(VrbTriEst& est,
                 est.jumpBuf[e][est.jumpCnt[e]++] = meas;
             }
             if (est.jumpCnt[e] < kEdgeJumpConfirm) {
-                // Reject 1..3 out-of-range/triangle-violating spikes completely
                 est.uwb_jump_streak = static_cast<uint8_t>(est.jumpCnt[e]);
                 continue;
             }
-            float sum = 0.0f;
-            for (uint8_t k = 0U; k < kEdgeJumpConfirm; ++k) {
-                sum += est.jumpBuf[e][k];
-            }
-            dUse = sum * (1.0f / static_cast<float>(kEdgeJumpConfirm));
             est.jumpCnt[e] = 0U;
             est.uwb_jump_streak = 0U;
         } else {
@@ -385,13 +372,16 @@ inline void updateTriangleEstimate(VrbTriEst& est,
             est.uwb_jump_streak = 0U;
         }
 
-        const float corr = 0.5f * kEdgeFuseGain * (dUse - l) / l;
+        // Huber robust kernel: full weight inside kEdgeHuberDeltaM, bounded influence on multipath outliers
+        const float wHuber = (absR <= kEdgeHuberDeltaM) ? 1.0f : (kEdgeHuberDeltaM / absR);
+        const float effStep = wHuber * r;
+        const float corr = 0.5f * kEdgeFuseGain * effStep / l;
         est.pN[a] += corr * dN;
         est.pE[a] += corr * dE;
         est.pN[b] -= corr * dN;
         est.pE[b] -= corr * dE;
 
-        est.lastAcceptedM[e] = dUse;
+        est.lastAcceptedM[e] = l + effStep;
         est.edgeAccepted[e] = true;
         est.lastEdgeMs[e] = now_ms;
     }
@@ -585,6 +575,21 @@ inline VrbNodeOut computeNodeCommand(int selfIdx,
         ffE[i] = motionAllowed ? ((qNextE - qE) / dt) : 0.0f;
         posErrN[i] = qN - (est.pN[i] - cN);
         posErrE[i] = qE - (est.pE[i] - cE);
+        if (est.stopTooClose) {
+            // Strip any inward radial shape error while inside stop separation
+            const float rN = est.pN[i] - cN;
+            const float rE = est.pE[i] - cE;
+            const float rLen = hypotf(rN, rE);
+            if (rLen > 0.10f) {
+                const float uN = rN / rLen;
+                const float uE = rE / rLen;
+                const float dot = posErrN[i] * uN + posErrE[i] * uE;
+                if (dot < 0.0f) {
+                    posErrN[i] -= dot * uN;
+                    posErrE[i] -= dot * uE;
+                }
+            }
+        }
         const float pe = hypotf(posErrN[i], posErrE[i]);
         if (pe > maxPosErr) maxPosErr = pe;
     }
@@ -629,7 +634,7 @@ inline VrbNodeOut computeNodeCommand(int selfIdx,
             const float l = hypotf(dN, dE);
             if (l < 0.15f) continue;
             const float errL = est.lastAcceptedM[e] - target_L_m;
-            if (!est.uwb_tri_valid && errL >= 0.0f) continue;
+            if ((!est.uwb_tri_valid || est.stopTooClose) && errL >= 0.0f) continue;
             const float kEdge = (errL < 0.0f) ? kUwbShrinkKp : kUwbDirectKp;
             const float pushMag = -0.5f * kEdge * errL; // >0 pushes a away from b
             const float uN = dN / l;
@@ -648,14 +653,30 @@ inline VrbNodeOut computeNodeCommand(int selfIdx,
     avgFbN /= 3.0f;
     avgFbE /= 3.0f;
 
-    // 6) LPF observer feedback ONLY (preserve exact discrete chord FF), then common proportional speed/slew caps
+    // 6) Independent inward contraction speed cap + LPF observer feedback ONLY + common proportional caps
+    const float maxInward = (est.stopTooClose || !est.uwb_tri_valid)
+                                ? 0.0f
+                                : fmaxf(kMaxInwardSpeedMs,
+                                        (dLEff < -0.01f ? (fabsf(dLEff) / kSqrt3 + 0.06f) : 0.0f));
     const float alpha = 1.0f - expf(-dt / kFbSmoothTauS);
     float targetN[3] = {0.0f, 0.0f, 0.0f};
     float targetE[3] = {0.0f, 0.0f, 0.0f};
     float maxSpd = 0.0f;
     for (int i = 0; i < 3; ++i) {
-        const float relN = fbN[i] - avgFbN;
-        const float relE = fbE[i] - avgFbE;
+        float relN = fbN[i] - avgFbN;
+        float relE = fbE[i] - avgFbE;
+        const float rN = est.pN[i] - cN;
+        const float rE = est.pE[i] - cE;
+        const float rLen = hypotf(rN, rE);
+        if (rLen > 0.10f) {
+            const float uN = rN / rLen;
+            const float uE = rE / rLen;
+            const float vRad = relN * uN + relE * uE;
+            if (vRad < -maxInward) {
+                relN -= (vRad + maxInward) * uN;
+                relE -= (vRad + maxInward) * uE;
+            }
+        }
         const float corrN = u0N + relN;
         const float corrE = u0E + relE;
         est.fbFiltN[i] += alpha * (corrN - est.fbFiltN[i]);

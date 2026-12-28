@@ -327,6 +327,7 @@ static uint32_t g_vrbExitLoiterUntilMs = 0U;
 static uint8_t g_vrbAirPendAction = 0U; // 0=none, 1=GUIDED, 2=LOITER, 3=LAND, 4=ESTOP
 static uint16_t g_ch8VrbLatchUs = 965U;
 static bool g_ch8VrbMoved = false;
+static bool g_vrbSideLatched = false;
 static float g_omegaStickFilt = 0.0f;
 static uint32_t g_lastVrbRcKeepaliveMs = 0U;
 
@@ -940,6 +941,7 @@ static void seedVrbStateOnEnable(uint32_t now) {
     g_vrbRamp.g_ref_e = 0.0f;
     g_omegaStickFilt = 0.0f;
     g_vrbOmegaDes = 0.0f;
+    g_vrbSideLatched = false;
     g_lastVrbRcKeepaliveMs = 0U;
     vrb::resetTriangleEstimate(g_vrbTriEst, g_vrbTargetLM);
 }
@@ -950,24 +952,33 @@ static void gatherBestFilteredEdges(uint32_t now, float edgeM[3], uint16_t edgeC
         edgeCnt[e] = 0U;
         edgeOk[e] = false;
     }
-    auto peerFresh = [&](uint32_t ms) { return ms != 0U && (now - ms <= 1200U); };
-    // Prefer peer-broadcasted filtered values as fallback (never raw unfiltered NLOS spikes)
-    uint32_t bestAgeMs[3] = {0xFFFFFFFFU, 0xFFFFFFFFU, 0xFFFFFFFFU};
-    for (int i = 0; i < 3; ++i) {
-        if (!peerFresh(g_vrbPeerRxMs[i])) continue;
-        const uint32_t age = now - g_vrbPeerRxMs[i];
-        const auto& p = g_vrbPeers[i];
-        if (std::isfinite(p.d_ab_m) && p.d_ab_m > 0.25f && age < bestAgeMs[0]) {
-            edgeM[0] = p.d_ab_m; edgeCnt[0] = p.ab_cnt; edgeOk[0] = true; bestAgeMs[0] = age;
+    auto peerFresh = [&](uint32_t ms) { return ms != 0U && (now - ms <= 700U); };
+    // Single authoritative primary peer per remote edge (prevents 50 Hz edge_cnt ping-pong between two peers):
+    //   AB (0): primary A (vtx 1), fallback B (vtx 2)
+    //   AC (1): primary A (vtx 1), fallback C (vtx 0)
+    //   BC (2): primary B (vtx 2), fallback C (vtx 0)
+    auto pickEdge = [&](int e, int primaryVtx, int fallbackVtx) {
+        if (peerFresh(g_vrbPeerRxMs[primaryVtx])) {
+            const auto& p = g_vrbPeers[primaryVtx];
+            const float d = (e == 0) ? p.d_ab_m : ((e == 1) ? p.d_ac_m : p.d_bc_m);
+            const uint16_t c = (e == 0) ? p.ab_cnt : ((e == 1) ? p.ac_cnt : p.bc_cnt);
+            if (std::isfinite(d) && d > 0.25f) {
+                edgeM[e] = d; edgeCnt[e] = c; edgeOk[e] = true; return;
+            }
         }
-        if (std::isfinite(p.d_ac_m) && p.d_ac_m > 0.25f && age < bestAgeMs[1]) {
-            edgeM[1] = p.d_ac_m; edgeCnt[1] = p.ac_cnt; edgeOk[1] = true; bestAgeMs[1] = age;
+        if (peerFresh(g_vrbPeerRxMs[fallbackVtx])) {
+            const auto& p = g_vrbPeers[fallbackVtx];
+            const float d = (e == 0) ? p.d_ab_m : ((e == 1) ? p.d_ac_m : p.d_bc_m);
+            const uint16_t c = (e == 0) ? p.ab_cnt : ((e == 1) ? p.ac_cnt : p.bc_cnt);
+            if (std::isfinite(d) && d > 0.25f) {
+                edgeM[e] = d; edgeCnt[e] = c; edgeOk[e] = true;
+            }
         }
-        if (std::isfinite(p.d_bc_m) && p.d_bc_m > 0.25f && age < bestAgeMs[2]) {
-            edgeM[2] = p.d_bc_m; edgeCnt[2] = p.bc_cnt; edgeOk[2] = true; bestAgeMs[2] = age;
-        }
-    }
-    // Prefer local DW1000 RangeFilter output when fresh
+    };
+    pickEdge(0, 1, 2);
+    pickEdge(1, 1, 0);
+    pickEdge(2, 2, 0);
+    // Prefer local DW1000 RangeFilter output when fresh (<= 700 ms)
     if (uwb_p2p::NODE == 5U) {
         if (peerFresh(g_uwbSnap.peer_ok_ms[1]) && std::isfinite(g_uwbSnap.peer_filt_m[1])) {
             edgeM[0] = g_uwbSnap.peer_filt_m[1]; edgeCnt[0] = static_cast<uint16_t>(g_uwbSnap.peer_ok_cnt[1] & 0xFFFFU); edgeOk[0] = true;
@@ -2479,7 +2490,8 @@ static void tickAirborneVrbSwitch(uint32_t now, bool fcAlive) {
             float eM[3] = {NAN, NAN, NAN}; uint16_t eC[3] = {0, 0, 0}; bool eOk[3] = {false, false, false};
             gatherBestFilteredEdges(now, eM, eC, eOk);
             // Always latch real average side length when all 3 filtered edges are valid (ignore CH8 until pilot moves it >=40 us)
-            if (eOk[0] && eOk[1] && eOk[2] && vrb::triangleInequalityOk(eM[0], eM[1], eM[2], 0.05f)) {
+            const bool triInitOk = eOk[0] && eOk[1] && eOk[2] && vrb::triangleInequalityOk(eM[0], eM[1], eM[2], 0.05f);
+            if (triInitOk) {
                 g_vrbTargetLM = vrb::clampf((eM[0] + eM[1] + eM[2]) / 3.0f, vrb::kLMin, vrb::kLMax);
             } else if (validRc(g_rcCh8Us)) {
                 const float u = vrb::clampf((static_cast<float>(g_rcCh8Us) - 965.0f) / 1100.0f, 0.0f, 1.0f);
@@ -2491,6 +2503,7 @@ static void tickAirborneVrbSwitch(uint32_t now, bool fcAlive) {
             g_vrbAirAuto = true;
             g_vrbEnable = true;
             seedVrbStateOnEnable(now);
+            g_vrbSideLatched = triInitOk;
             float initTheta = 0.0f;
             if (g_vrbPeerRxMs[0] != 0U && (now - g_vrbPeerRxMs[0] <= 600U) &&
                 std::isfinite(g_vrbPeers[0].yaw_delta_rad)) {
@@ -2537,6 +2550,7 @@ static void tickAirborneVrbSwitch(uint32_t now, bool fcAlive) {
                 g_omegaStickFilt = 0.0f;
                 g_vrbOmegaDes = 0.0f;
                 g_ch8VrbMoved = false;
+                g_vrbSideLatched = false;
                 if (g_fcArmed && fcAlive && !estop && !landSw && ch5Loiter &&
                     g_fcCustomMode == COPTER_MODE_GUIDED) {
                     g_vrbLastModeCmdMs = now;
@@ -2616,31 +2630,31 @@ static void tickVrbSwarm(uint32_t now, bool fcAlive) {
         pp.ab_cnt = 0U;
         pp.ac_cnt = 0U;
         pp.bc_cnt = 0U;
-        // Broadcast ONLY RangeFilter-accepted distances + monotonic sample counters (never leak raw NLOS spikes)
+        // Broadcast ONLY RangeFilter-accepted distances + monotonic sample counters (<= 700 ms fresh)
         if (uwb_p2p::NODE == 5U) {
-            if (g_uwbSnap.peer_ok_ms[1] != 0 && now - g_uwbSnap.peer_ok_ms[1] <= 1200U && std::isfinite(g_uwbSnap.peer_filt_m[1])) {
+            if (g_uwbSnap.peer_ok_ms[1] != 0 && now - g_uwbSnap.peer_ok_ms[1] <= 700U && std::isfinite(g_uwbSnap.peer_filt_m[1])) {
                 pp.d_ab_m = g_uwbSnap.peer_filt_m[1];
                 pp.ab_cnt = static_cast<uint16_t>(g_uwbSnap.peer_ok_cnt[1] & 0xFFFFU);
             }
-            if (g_uwbSnap.peer_ok_ms[2] != 0 && now - g_uwbSnap.peer_ok_ms[2] <= 1200U && std::isfinite(g_uwbSnap.peer_filt_m[2])) {
+            if (g_uwbSnap.peer_ok_ms[2] != 0 && now - g_uwbSnap.peer_ok_ms[2] <= 700U && std::isfinite(g_uwbSnap.peer_filt_m[2])) {
                 pp.d_ac_m = g_uwbSnap.peer_filt_m[2];
                 pp.ac_cnt = static_cast<uint16_t>(g_uwbSnap.peer_ok_cnt[2] & 0xFFFFU);
             }
         } else if (uwb_p2p::NODE == 6U) {
-            if (g_uwbSnap.peer_ok_ms[0] != 0 && now - g_uwbSnap.peer_ok_ms[0] <= 1200U && std::isfinite(g_uwbSnap.peer_filt_m[0])) {
+            if (g_uwbSnap.peer_ok_ms[0] != 0 && now - g_uwbSnap.peer_ok_ms[0] <= 700U && std::isfinite(g_uwbSnap.peer_filt_m[0])) {
                 pp.d_ab_m = g_uwbSnap.peer_filt_m[0];
                 pp.ab_cnt = static_cast<uint16_t>(g_uwbSnap.peer_ok_cnt[0] & 0xFFFFU);
             }
-            if (g_uwbSnap.peer_ok_ms[2] != 0 && now - g_uwbSnap.peer_ok_ms[2] <= 1200U && std::isfinite(g_uwbSnap.peer_filt_m[2])) {
+            if (g_uwbSnap.peer_ok_ms[2] != 0 && now - g_uwbSnap.peer_ok_ms[2] <= 700U && std::isfinite(g_uwbSnap.peer_filt_m[2])) {
                 pp.d_bc_m = g_uwbSnap.peer_filt_m[2];
                 pp.bc_cnt = static_cast<uint16_t>(g_uwbSnap.peer_ok_cnt[2] & 0xFFFFU);
             }
         } else if (uwb_p2p::NODE == 7U) {
-            if (g_uwbSnap.peer_ok_ms[0] != 0 && now - g_uwbSnap.peer_ok_ms[0] <= 1200U && std::isfinite(g_uwbSnap.peer_filt_m[0])) {
+            if (g_uwbSnap.peer_ok_ms[0] != 0 && now - g_uwbSnap.peer_ok_ms[0] <= 700U && std::isfinite(g_uwbSnap.peer_filt_m[0])) {
                 pp.d_ac_m = g_uwbSnap.peer_filt_m[0];
                 pp.ac_cnt = static_cast<uint16_t>(g_uwbSnap.peer_ok_cnt[0] & 0xFFFFU);
             }
-            if (g_uwbSnap.peer_ok_ms[1] != 0 && now - g_uwbSnap.peer_ok_ms[1] <= 1200U && std::isfinite(g_uwbSnap.peer_filt_m[1])) {
+            if (g_uwbSnap.peer_ok_ms[1] != 0 && now - g_uwbSnap.peer_ok_ms[1] <= 700U && std::isfinite(g_uwbSnap.peer_filt_m[1])) {
                 pp.d_bc_m = g_uwbSnap.peer_filt_m[1];
                 pp.bc_cnt = static_cast<uint16_t>(g_uwbSnap.peer_ok_cnt[1] & 0xFFFFU);
             }
@@ -2760,6 +2774,21 @@ static void tickVrbSwarm(uint32_t now, bool fcAlive) {
             } else if (g_vrbExtVelMs != 0U && (now - g_vrbExtVelMs <= 600U)) {
                 vNDes = g_vrbExtVn;
                 vEDes = g_vrbExtVe;
+            }
+        }
+        // Late-latch real average side length when all 3 edges first become valid (prevents CH8=965 snap-in)
+        if (g_vrbAirAuto && !g_vrbSideLatched && !g_ch8VrbMoved) {
+            float eM[3] = {NAN, NAN, NAN}; uint16_t eC[3] = {0, 0, 0}; bool eOk[3] = {false, false, false};
+            gatherBestFilteredEdges(now, eM, eC, eOk);
+            if (eOk[0] && eOk[1] && eOk[2] && vrb::triangleInequalityOk(eM[0], eM[1], eM[2], 0.05f)) {
+                g_vrbTargetLM = vrb::clampf((eM[0] + eM[1] + eM[2]) / 3.0f, vrb::kLMin, vrb::kLMax);
+                g_vrbRamp.target_L = g_vrbTargetLM;
+                g_vrbRamp.dL_dt = 0.0f;
+                g_vrbSideLatched = true;
+                if (!g_vrbTriEst.uwb_tri_valid) {
+                    vrb::resetTriangleEstimateFromEdges(g_vrbTriEst, eM[0], eM[1], eM[2],
+                                                        g_vrbTargetLM, now, g_vrbRamp.theta_orbit);
+                }
             }
         }
         const bool triSafe = g_vrbTriEst.uwb_tri_valid && !g_vrbTriEst.stopTooClose;
