@@ -186,6 +186,7 @@ struct VrbTriEst {
     bool initialized = false;
     bool uwb_tri_valid = false;
     bool stopTooClose = false;
+    bool uwbSeeded = false;   // true once geometry came from a complete consistent UWB triangle
     uint8_t uwb_jump_streak = 0;
 
     // Per-edge single-fusion + 4-sample jump-confirmation state (0=AB, 1=AC, 2=BC)
@@ -239,6 +240,7 @@ inline void resetTriangleEstimate(VrbTriEst& est, float L_init = 1.00f, float in
     }
     est.initialized = true;
     est.uwb_tri_valid = false;
+    est.uwbSeeded = false;
 }
 
 inline bool triangleInequalityOk(float dAB, float dAC, float dBC, float margin = 0.05f) {
@@ -297,6 +299,7 @@ inline void resetTriangleEstimateFromEdges(VrbTriEst& est,
     est.stopTooClose = (d_ab_m <= kStopSepM) || (d_ac_m <= kStopSepM) || (d_bc_m <= kStopSepM);
     est.initialized = true;
     est.uwb_tri_valid = true;
+    est.uwbSeeded = true;
 }
 
 inline void updateTriangleEstimate(VrbTriEst& est,
@@ -316,6 +319,22 @@ inline void updateTriangleEstimate(VrbTriEst& est,
                                        edge_valid[2] ? edge_m[2] : NAN,
                                        L_fallback,
                                        now_ms);
+    }
+
+    // One-time UWB re-seed: if the estimator started from the nominal fallback triangle (edges missing at VRB
+    // entry), snap geometry to the first complete, consistent UWB triangle instead of slowly Huber-converging
+    // (a slow convergence would make the controller push the fleet outward while est < real). Centroid and
+    // rotation phase are preserved.
+    if (!est.uwbSeeded && edge_valid[0] && edge_valid[1] && edge_valid[2] &&
+        triangleInequalityOk(edge_m[0], edge_m[1], edge_m[2], 0.05f)) {
+        const float cN0 = (est.pN[0] + est.pN[1] + est.pN[2]) / 3.0f;
+        const float cE0 = (est.pE[0] + est.pE[1] + est.pE[2]) / 3.0f;
+        const float phi0 = atan2f(est.pE[0] - cE0, est.pN[0] - cN0);
+        resetTriangleEstimateFromEdges(est, edge_m[0], edge_m[1], edge_m[2], L_fallback, now_ms, phi0);
+        for (int i = 0; i < 3; ++i) {
+            est.pN[i] += cN0;
+            est.pE[i] += cE0;
+        }
     }
 
     // Step A: Ground-frame optical-flow velocity prediction (DO NOT subtract mean velocity!)

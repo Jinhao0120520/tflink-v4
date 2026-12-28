@@ -693,6 +693,148 @@ static bool test_9_crash_replay_anti_collision() {
     return (minEdge >= 0.85f) && (maxInwardCmd <= 0.16f) && (vRadStop >= -1e-4f);
 }
 
+static bool test_10_reseed_from_nominal_fallback() {
+    std::printf("[TEST 10] Estimator started from 0.95m nominal fallback re-seeds to real 1.65m triangle on first complete UWB set\n");
+    const float L0 = 1.65f, dt = 0.02f, theta = 0.30f;
+    vrb::VrbTriEst est{};
+    vrb::resetTriangleEstimate(est, 0.95f, theta);
+    const float zero[3] = {0, 0, 0};
+    const float z[3] = {0.94f, 0.94f, 0.94f};
+    const bool vOk[3] = {true, true, true}, zOk[3] = {true, true, true};
+    uint16_t cnt[3] = {1, 1, 1};
+    const float eM[3] = {L0, L0, L0};
+    const bool eOk[3] = {true, true, true};
+    float maxSpd = 0.0f;
+    for (int k = 1; k <= 100; ++k) {
+        if (k % 7 == 0) { cnt[0]++; cnt[1]++; cnt[2]++; }
+        vrb::updateTriangleEstimate(est, zero, zero, vOk, eM, cnt, eOk, 1000U + k * 20U, dt, L0);
+        vrb::computeNodeCommand(0, est, zero, zero, vOk, z, zOk,
+                                0.0f, 0.0f, theta, 0.0f, 0.0f, 0.0f,
+                                L0, 0.0f, 0.94f, false, 0.0f, 0.0f, 1.2f, dt);
+        for (int i = 0; i < 3; ++i) {
+            maxSpd = std::fmax(maxSpd, std::hypotf(est.lastCmdN[i], est.lastCmdE[i]));
+        }
+    }
+    float maxErr = 0.0f;
+    for (int e = 0; e < 3; ++e) maxErr = std::fmax(maxErr, std::fabs(edgeDist(est.pN, est.pE, e) - L0));
+    std::printf("  seeded=%d maxEdgeErr=%.4fm maxCmd=%.4fm/s\n", est.uwbSeeded ? 1 : 0, maxErr, maxSpd);
+    return est.uwbSeeded && (maxErr < 0.03f) && (maxSpd < 0.05f);
+}
+
+static bool test_11_valid_edges_bounded_shrink() {
+    std::printf("[TEST 11] All edges valid, real L=1.65m but target 0.95m (latch failed): shrink is rate-capped and stops above 0.85m\n");
+    const float L0 = 1.65f, targetL = 0.95f, dt = 0.02f;
+    vrb::VrbTriEst est{};
+    vrb::resetTriangleEstimateFromEdges(est, L0, L0, L0, targetL, 100U, 0.0f);
+    float trueN[3] = {est.pN[0], est.pN[1], est.pN[2]};
+    float trueE[3] = {est.pE[0], est.pE[1], est.pE[2]};
+    float velN[3] = {0}, velE[3] = {0};
+    float z[3] = {0.94f, 0.94f, 0.94f};
+    bool vOk[3] = {true, true, true}, zOk[3] = {true, true, true};
+    uint16_t cnt[3] = {1, 1, 1};
+    const float tau[3] = {0.20f, 0.12f, 0.18f};
+    float minEdge = L0, maxInwardCmd = 0.0f;
+    for (int k = 1; k <= 600; ++k) { // 12 s
+        if (k % 7 == 0) { cnt[0]++; cnt[1]++; cnt[2]++; }
+        float eM[3] = {edgeDist(trueN, trueE, 0), edgeDist(trueN, trueE, 1), edgeDist(trueN, trueE, 2)};
+        bool eOk[3] = {true, true, true};
+        vrb::updateTriangleEstimate(est, velN, velE, vOk, eM, cnt, eOk, 100U + static_cast<uint32_t>(k * 20), dt, targetL);
+        vrb::computeNodeCommand(0, est, velN, velE, vOk, z, zOk,
+                                0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                                targetL, 0.0f, 0.94f, false, 0.0f, 0.0f, 1.2f, dt);
+        const float cN = (est.pN[0] + est.pN[1] + est.pN[2]) / 3.0f;
+        const float cE = (est.pE[0] + est.pE[1] + est.pE[2]) / 3.0f;
+        for (int i = 0; i < 3; ++i) {
+            const float rN = est.pN[i] - cN, rE = est.pE[i] - cE;
+            const float rLen = std::fmax(0.1f, std::hypotf(rN, rE));
+            const float vRad = (est.lastCmdN[i] * rN + est.lastCmdE[i] * rE) / rLen;
+            if (-vRad > maxInwardCmd) maxInwardCmd = -vRad;
+            const float a = 1.0f - std::exp(-dt / tau[i]);
+            velN[i] += a * (est.lastCmdN[i] - velN[i]);
+            velE[i] += a * (est.lastCmdE[i] - velE[i]);
+            trueN[i] += velN[i] * dt;
+            trueE[i] += velE[i] * dt;
+        }
+        for (int e = 0; e < 3; ++e) minEdge = std::fmin(minEdge, edgeDist(trueN, trueE, e));
+    }
+    std::printf("  minEdge=%.3fm maxInwardCmd=%.3fm/s final=(AB=%.3f AC=%.3f BC=%.3f)\n",
+                minEdge, maxInwardCmd, edgeDist(trueN, trueE, 0), edgeDist(trueN, trueE, 1), edgeDist(trueN, trueE, 2));
+    return (minEdge >= 0.85f) && (maxInwardCmd <= 0.16f);
+}
+
+static uint32_t g_rng = 12345U;
+static float rnd01() { g_rng = g_rng * 1664525U + 1013904223U; return (g_rng >> 8) * (1.0f / 16777216.0f); }
+static float rndn() { return (rnd01() + rnd01() + rnd01() + rnd01() - 2.0f) * 1.732f; } // ~N(0,1)
+
+static bool run_long_hover(const char* label, const float biasN[3], const float biasE[3], float* outRotDeg, float sigma = 0.04f, float pSpike = 0.01f, float pDrop = 0.15f) {
+    const float Lstar = 1.30f, dt = 0.02f;
+    vrb::VrbTriEst est{};
+    vrb::resetTriangleEstimateFromEdges(est, Lstar, Lstar, Lstar, Lstar, 100U, 0.0f);
+    float trueN[3] = {est.pN[0], est.pN[1], est.pN[2]};
+    float trueE[3] = {est.pE[0], est.pE[1], est.pE[2]};
+    float velN[3] = {0}, velE[3] = {0};
+    float z[3] = {0.95f, 0.95f, 0.95f};
+    bool vOk[3] = {true, true, true}, zOk[3] = {true, true, true};
+    uint16_t cnt[3] = {1, 1, 1};
+    const float tau[3] = {0.20f, 0.12f, 0.18f};
+    const float phi0 = std::atan2(trueE[0], trueN[0]);
+    float maxEdgeErr = 0.0f, minEdge = 9.0f, maxCentroid = 0.0f, maxRot = 0.0f;
+    int invalidTicks = 0;
+    const int steps = 24000; // 480 s
+    for (int k = 1; k <= steps; ++k) {
+        float measVN[3], measVE[3];
+        for (int i = 0; i < 3; ++i) { measVN[i] = velN[i] + biasN[i]; measVE[i] = velE[i] + biasE[i]; }
+        float eM[3]; bool eOk[3] = {true, true, true};
+        for (int e = 0; e < 3; ++e) eM[e] = edgeDist(trueN, trueE, e);
+        if (k % 7 == 0) { // ~7 Hz UWB, 15% drop, sigma 4 cm, 1% +0.5 m multipath spike
+            for (int e = 0; e < 3; ++e) {
+                if (rnd01() < pDrop) continue;
+                cnt[e]++;
+                eM[e] += sigma * rndn();
+                if (rnd01() < pSpike) eM[e] += 0.5f;
+            }
+        }
+        vrb::updateTriangleEstimate(est, measVN, measVE, vOk, eM, cnt, eOk, 100U + static_cast<uint32_t>(k * 20), dt, Lstar);
+        if (!est.uwb_tri_valid) ++invalidTicks;
+        vrb::computeNodeCommand(0, est, measVN, measVE, vOk, z, zOk,
+                                0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                                Lstar, 0.0f, 0.95f, false, 0.0f, 0.0f, 1.2f, dt);
+        for (int i = 0; i < 3; ++i) {
+            const float a = 1.0f - std::exp(-dt / tau[i]);
+            velN[i] += a * (est.lastCmdN[i] - velN[i]);
+            velE[i] += a * (est.lastCmdE[i] - velE[i]);
+            trueN[i] += velN[i] * dt;
+            trueE[i] += velE[i] * dt;
+        }
+        const float cN = (trueN[0] + trueN[1] + trueN[2]) / 3.0f;
+        const float cE = (trueE[0] + trueE[1] + trueE[2]) / 3.0f;
+        for (int e = 0; e < 3; ++e) {
+            const float d = edgeDist(trueN, trueE, e);
+            minEdge = std::fmin(minEdge, d);
+            if (k > 3000) maxEdgeErr = std::fmax(maxEdgeErr, std::fabs(d - Lstar));
+        }
+        maxCentroid = std::fmax(maxCentroid, std::hypotf(cN, cE));
+        float rot = std::fabs(vrb::wrapPi(std::atan2(trueE[0] - cE, trueN[0] - cN) - phi0)) * 57.29578f;
+        maxRot = std::fmax(maxRot, rot);
+    }
+    if (outRotDeg) *outRotDeg = maxRot;
+    std::printf("  [%s] 480s: minEdge=%.3fm maxEdgeErr(60s..480s)=%.3fm maxCentroidDrift=%.3fm maxRotation=%.1fdeg invalidTicks=%d/%d\n",
+                label, minEdge, maxEdgeErr, maxCentroid, maxRot, invalidTicks, steps);
+    return (minEdge > 0.90f) && (maxEdgeErr < 0.12f);
+}
+
+static bool test_12_eight_minute_static_hover() {
+    std::printf("[TEST 12] 8-minute static hover, no stick input: noisy/dropping UWB + flow velocity bias\n");
+    const float b0N[3] = {0, 0, 0}, b0E[3] = {0, 0, 0};
+    const float b1N[3] = {+0.006f, 0.0f, -0.023f}, b1E[3] = {-0.005f, 0.0f, -0.005f}; // B#40/C#26 measured
+    const float b2N[3] = {-0.04f, 0.0f, +0.10f}, b2E[3] = {0.0f, 0.0f, +0.11f};       // worst: B#41 +0.15 m/s
+    float r0, r1, r2;
+    const bool a = run_long_hover("no bias", b0N, b0E, &r0);
+    const bool b = run_long_hover("B#40/C#26 bias", b1N, b1E, &r1);
+    const bool c = run_long_hover("worst B#41 bias", b2N, b2E, &r2);
+    return a && b && c;
+}
+
 int main() {
     const bool ok1 = test_1_unequal_initial_triangle();
     const bool ok2 = test_2_orbit_with_ch4_jitter_and_flow_lag();
@@ -702,12 +844,17 @@ int main() {
     const bool ok6 = test_6_rigid_body_coordinated_yaw_turn();
     const bool ok7 = test_7_uwb_primary_resists_real_flow_bias();
     const bool ok8 = test_8_uwb_primary_resists_inward_tether_pull();
+    const bool ok12 = test_12_eight_minute_static_hover();
+    std::printf("T12 (diagnostic, NOT in exit code)=%s  [KNOWN LIMITATION: formation rotation about centroid is unobservable from UWB distances; flow-velocity bias makes est frame rotate vs world]\n", ok12 ? "PASS" : "FAIL");
     const bool ok9 = test_9_crash_replay_anti_collision();
-    std::printf("\nSUMMARY: T1=%s T2=%s T3=%s T4=%s T5=%s T6=%s T7=%s T8=%s T9=%s\n",
+    const bool ok10 = test_10_reseed_from_nominal_fallback();
+    const bool ok11 = test_11_valid_edges_bounded_shrink();
+    std::printf("\nSUMMARY: T1=%s T2=%s T3=%s T4=%s T5=%s T6=%s T7=%s T8=%s T9=%s T10=%s T11=%s\n",
                 ok1 ? "PASS" : "FAIL", ok2 ? "PASS" : "FAIL",
                 ok3 ? "PASS" : "FAIL", ok4 ? "PASS" : "FAIL",
                 ok5 ? "PASS" : "FAIL", ok6 ? "PASS" : "FAIL",
                 ok7 ? "PASS" : "FAIL", ok8 ? "PASS" : "FAIL",
-                ok9 ? "PASS" : "FAIL");
-    return (ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9) ? 0 : 1;
+                ok9 ? "PASS" : "FAIL",
+                ok10 ? "PASS" : "FAIL", ok11 ? "PASS" : "FAIL");
+    return (ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10 && ok11) ? 0 : 1;
 }

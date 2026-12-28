@@ -85,7 +85,7 @@
      $$d_{\text{pred}} = d_{\text{prev}} + \Delta d_{\text{flow}}, \quad r = d_{\text{uwb}} - d_{\text{pred}}$$  
      以固定 Huber 權重 $w = \min(1, \delta / |r|)$（建議 $\delta \approx 0.15\text{ m}$）與固定互補增益 $\alpha \approx 0.25\text{–}0.35$ 融合：  
      $$d \leftarrow d_{\text{pred}} + (\alpha \cdot w) \cdot r$$  
-     **優點**：沒有協方差塌縮、沒有靜止 `holdLocked_` 鎖死、`0.7 m/s` 對衝時理論滯後 **`< 0.08 m`**。
+     **優點**：沒有協方差塌縮、沒有靜止 `holdLocked_` 鎖死。（**更正**：v5.3 實測模擬在 `0.70 m/s` 對衝下濾波滯後仍有 `0.16–0.31 m`，並非 `< 0.08 m`；v5.3 靠「向內速度上限 0.15 m/s」把實際滯後壓到約 `0.06 m` 量級，而不是靠濾波本身。）
   4. **多邊形幾何約束（加權最小二乘 / 殘差限幅）**  
      僅在三邊皆新鮮且未違反物理速度約束時修正三角形頂點，單邊過期或 NLOS 期間不允許拿舊大距離反殺另外兩條真實變小的邊。
 

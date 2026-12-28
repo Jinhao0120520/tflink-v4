@@ -67,6 +67,8 @@ class RangeFilter {
     static constexpr float kMaxSpeed = 2.5f;
     static constexpr uint32_t kMaxGapMs = 1500U;
     static constexpr float kHuberDeltaM = 0.15f;
+    // True (un-inflated) RxPower-FpPower gate. Decawave APS006: <6 dB LOS, >10 dB likely NLOS.
+    static constexpr float kNlosGateDb = 10.0f;
     static constexpr unsigned kJumpConfirmCount = 3U;
     Sample window_[3]{}, candidates_[kJumpConfirmCount]{};
     unsigned count_ = 0U, candidateCount_ = 0U;
@@ -85,10 +87,10 @@ class RangeFilter {
 public:
     const char* update(float metres, float deltaDb, uint32_t ms, float& filtered, float& speed) {
         if (!std::isfinite(metres) || metres <= 0.02f || metres >= 80.0f ||
-            !std::isfinite(deltaDb) || deltaDb >= 13.5f) {
+            !std::isfinite(deltaDb) || deltaDb >= kNlosGateDb) {
             candidateCount_ = 0U;
             if (!std::isfinite(deltaDb)) return "rf_invalid";
-            return deltaDb >= 13.5f ? "nlos" : "range_invalid";
+            return deltaDb >= kNlosGateDb ? "nlos" : "range_invalid";
         }
         const Sample sample{metres, ms};
         if (count_ > 0U) {
