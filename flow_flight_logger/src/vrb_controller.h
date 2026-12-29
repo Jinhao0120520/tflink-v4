@@ -30,7 +30,7 @@ constexpr float kAlphaOrbitMax = 0.25f;    // rad/s^2 (~14 deg/s^2) orbit angula
 constexpr float kYawFollowKp = 1.60f;      // rad/s per rad rigid-body heading lock (C->theta, A/B->C)
 constexpr float kYawRateMax = 0.45f;       // rad/s (~26 deg/s) coordinated yaw rate cap
 constexpr float kSinThetaMax = 0.6428f;    // sin(40 deg) hard ceiling (sweet spot 25..35 deg)
-constexpr float kCeilingZM = 1.95f;        // Indoor ceiling guard (m)
+constexpr float kCeilingZM = 2.35f;        // Indoor ceiling guard (m, accommodates slung-load hover)
 
 // Decoupled ground-centroid & Huber flow-aided UWB controller (v5.3)
 // Optical flow predicts 50 Hz vertex motion; UWB updates apply a Huber robust kernel
@@ -70,6 +70,16 @@ constexpr int kEdgeB[3] = { 2, 0, 0 };
 
 inline float clampf(float x, float lo, float hi) {
     return fmaxf(lo, fminf(hi, x));
+}
+
+inline float projectSlantEdgeToHoriz(float d3d, float zA, bool zAOk, float zB, bool zBOk) {
+    if (!isfinite(d3d)) return d3d;
+    if (zAOk && zBOk && isfinite(zA) && isfinite(zB)) {
+        const float dz = zA - zB;
+        const float sq = d3d * d3d - dz * dz;
+        return (sq > 0.04f) ? sqrtf(sq) : 0.20f;
+    }
+    return d3d;
 }
 
 inline float wrapPi(float a) {
@@ -203,6 +213,9 @@ struct VrbTriEst {
     float fbFiltE[3] = {0.0f, 0.0f, 0.0f};
     float lastCmdN[3] = {0.0f, 0.0f, 0.0f};
     float lastCmdE[3] = {0.0f, 0.0f, 0.0f};
+    float lastOdomN[3] = {0.0f, 0.0f, 0.0f};
+    float lastOdomE[3] = {0.0f, 0.0f, 0.0f};
+    bool hasLastOdom[3] = {false, false, false};
     bool shapeLocked = false;
 };
 
@@ -212,6 +225,9 @@ inline void clearControllerState(VrbTriEst& est) {
         est.fbFiltE[i] = 0.0f;
         est.lastCmdN[i] = 0.0f;
         est.lastCmdE[i] = 0.0f;
+        est.lastOdomN[i] = 0.0f;
+        est.lastOdomE[i] = 0.0f;
+        est.hasLastOdom[i] = false;
         est.lastEdgeCnt[i] = 0U;
         est.hasEdgeCnt[i] = false;
         est.lastEdgeMs[i] = 0U;
@@ -260,6 +276,11 @@ inline void resetTriangleEstimateFromEdges(VrbTriEst& est,
                                            float init_theta_rad = 0.0f) {
     if (!triangleInequalityOk(d_ab_m, d_ac_m, d_bc_m, 0.05f)) {
         resetTriangleEstimate(est, L_fallback, init_theta_rad);
+        if ((isfinite(d_ab_m) && d_ab_m > 0.05f && d_ab_m <= kStopSepM) ||
+            (isfinite(d_ac_m) && d_ac_m > 0.05f && d_ac_m <= kStopSepM) ||
+            (isfinite(d_bc_m) && d_bc_m > 0.05f && d_bc_m <= kStopSepM)) {
+            est.stopTooClose = true;
+        }
         return;
     }
     clearControllerState(est);
@@ -302,6 +323,31 @@ inline void resetTriangleEstimateFromEdges(VrbTriEst& est,
     est.uwbSeeded = true;
 }
 
+inline void applyAuthoritativeEstimate(VrbTriEst& est,
+                                       const float pN[3],
+                                       const float pE[3],
+                                       const float edgeM[3],
+                                       bool triValid,
+                                       bool stopTooClose,
+                                       bool shapeLocked,
+                                       bool localStopClose) {
+    for (int i = 0; i < 3; ++i) {
+        if (isfinite(pN[i]) && isfinite(pE[i])) {
+            est.pN[i] = pN[i];
+            est.pE[i] = pE[i];
+        }
+        if (isfinite(edgeM[i]) && edgeM[i] > 0.20f) {
+            est.lastAcceptedM[i] = edgeM[i];
+            est.edgeAccepted[i] = true;
+        }
+    }
+    est.initialized = true;
+    est.uwbSeeded = true;
+    est.uwb_tri_valid = triValid;
+    est.stopTooClose = stopTooClose || localStopClose;
+    est.shapeLocked = shapeLocked && !localStopClose;
+}
+
 inline void updateTriangleEstimate(VrbTriEst& est,
                                    const float vx_n[3],
                                    const float vy_e[3],
@@ -311,7 +357,10 @@ inline void updateTriangleEstimate(VrbTriEst& est,
                                    const bool edge_valid[3],
                                    uint32_t now_ms,
                                    float dt_s,
-                                   float L_fallback = 1.00f) {
+                                   float L_fallback = 1.00f,
+                                   const float* odom_n = nullptr,
+                                   const float* odom_e = nullptr,
+                                   const bool* odom_valid = nullptr) {
     if (!est.initialized) {
         resetTriangleEstimateFromEdges(est,
                                        edge_valid[0] ? edge_m[0] : NAN,
@@ -337,13 +386,25 @@ inline void updateTriangleEstimate(VrbTriEst& est,
         }
     }
 
-    // Step A: Ground-frame optical-flow velocity prediction (DO NOT subtract mean velocity!)
-    if (dt_s > 1e-4f && dt_s <= 0.25f) {
-        for (int i = 0; i < 3; ++i) {
-            if (vel_valid[i] && isfinite(vx_n[i]) && isfinite(vy_e[i])) {
-                est.pN[i] += vx_n[i] * dt_s;
-                est.pE[i] += vy_e[i] * dt_s;
+    // Step A: Bias-free position-delta odometry (preferred) with optical-flow velocity fallback
+    for (int i = 0; i < 3; ++i) {
+        if (odom_n != nullptr && odom_e != nullptr && odom_valid != nullptr &&
+            odom_valid[i] && isfinite(odom_n[i]) && isfinite(odom_e[i])) {
+            if (est.hasLastOdom[i]) {
+                const float dn = odom_n[i] - est.lastOdomN[i];
+                const float de = odom_e[i] - est.lastOdomE[i];
+                if (hypotf(dn, de) <= 0.50f) {
+                    est.pN[i] += dn;
+                    est.pE[i] += de;
+                }
             }
+            est.lastOdomN[i] = odom_n[i];
+            est.lastOdomE[i] = odom_e[i];
+            est.hasLastOdom[i] = true;
+        } else if (dt_s > 1e-4f && dt_s <= 0.25f &&
+                   vel_valid[i] && isfinite(vx_n[i]) && isfinite(vy_e[i])) {
+            est.pN[i] += vx_n[i] * dt_s;
+            est.pE[i] += vy_e[i] * dt_s;
         }
     }
 

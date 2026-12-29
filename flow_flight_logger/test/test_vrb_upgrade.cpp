@@ -835,6 +835,197 @@ static bool test_12_eight_minute_static_hover() {
     return a && b && c;
 }
 
+static bool test_13_orbit_odom_vs_ekf_vel_bias() {
+    std::printf("[TEST 13] 360 deg CW+CCW orbit with real B#45/C#31 EKF vel bias + 25Hz bias-free odom\n");
+    const float Lstar = 1.30f, dt = 0.02f;
+    vrb::VrbTriEst est{};
+    vrb::resetTriangleEstimateFromEdges(est, Lstar, Lstar, Lstar, Lstar, 100U, 0.0f);
+    float trueN[3] = {est.pN[0], est.pN[1], est.pN[2]};
+    float trueE[3] = {est.pE[0], est.pE[1], est.pE[2]};
+    float velN[3] = {0}, velE[3] = {0};
+    float odomN[3] = {0}, odomE[3] = {0};
+    float z[3] = {1.12f, 1.12f, 1.12f};
+    bool vOk[3] = {true, true, true}, zOk[3] = {true, true, true}, oOk[3] = {true, true, true};
+    uint16_t cnt[3] = {1, 1, 1};
+    const float tau[3] = {0.20f, 0.12f, 0.18f};
+    // Exact B#45/C#31 EKF3 velocity bias vs position (C=0, A=1, B=2)
+    const float biasN[3] = {+0.025f, 0.0f, -0.029f};
+    const float biasE[3] = {+0.018f, 0.0f, +0.005f};
+
+    vrb::VrbRampState ramp{};
+    ramp.target_L = Lstar;
+    ramp.target_z = 1.12f;
+
+    float maxEdgeErr = 0.0f, maxRotErrDeg = 0.0f, maxCentroid = 0.0f;
+    const int steps = 2900; // 58 s (360 deg CW + stop + 360 deg CCW + stop)
+    for (int k = 1; k <= steps; ++k) {
+        const float t = k * dt;
+        const uint32_t now = 100U + static_cast<uint32_t>(k * 20);
+        const float omegaDes = (t < 24.5f) ? vrb::kOmegaMax : ((t < 29.0f) ? 0.0f : ((t < 53.5f) ? -vrb::kOmegaMax : 0.0f));
+        // 25 Hz odom position updates (every 2 ticks = 40 ms)
+        if (k % 2 == 0) {
+            for (int i = 0; i < 3; ++i) {
+                odomN[i] = trueN[i];
+                odomE[i] = trueE[i];
+            }
+        }
+        float measVN[3], measVE[3];
+        for (int i = 0; i < 3; ++i) {
+            measVN[i] = velN[i] + biasN[i];
+            measVE[i] = velE[i] + biasE[i];
+        }
+        float eM[3] = {edgeDist(trueN, trueE, 0), edgeDist(trueN, trueE, 1), edgeDist(trueN, trueE, 2)};
+        bool eOk[3] = {true, true, true};
+        if (k % 5 == 0) { cnt[0]++; cnt[1]++; cnt[2]++; }
+
+        vrb::stepFleetRamp(ramp, 0.0f, 0.0f, omegaDes, Lstar, 1.12f, false, 0.0f, dt);
+        vrb::updateTriangleEstimate(est, measVN, measVE, vOk, eM, cnt, eOk, now, dt, Lstar, odomN, odomE, oOk);
+        vrb::computeNodeCommand(0, est, measVN, measVE, vOk, z, zOk,
+                                ramp.v_fleet_n, ramp.v_fleet_e,
+                                ramp.theta_orbit, ramp.omega_orbit,
+                                ramp.g_ref_n, ramp.g_ref_e,
+                                ramp.target_L, ramp.dL_dt, ramp.target_z,
+                                false, 0.0f, 0.0f, 1.2f, dt);
+        for (int i = 0; i < 3; ++i) {
+            const float a = 1.0f - std::exp(-dt / tau[i]);
+            velN[i] += a * (est.lastCmdN[i] - velN[i]);
+            velE[i] += a * (est.lastCmdE[i] - velE[i]);
+            trueN[i] += velN[i] * dt;
+            trueE[i] += velE[i] * dt;
+        }
+        const float cN = (trueN[0] + trueN[1] + trueN[2]) / 3.0f;
+        const float cE = (trueE[0] + trueE[1] + trueE[2]) / 3.0f;
+        const float realPhi = std::atan2(trueE[0] - cE, trueN[0] - cN);
+        const float rotErr = std::fabs(vrb::wrapPi(realPhi - ramp.theta_orbit)) * 57.29578f;
+        maxRotErrDeg = std::fmax(maxRotErrDeg, rotErr);
+        maxCentroid = std::fmax(maxCentroid, std::hypotf(cN, cE));
+        for (int e = 0; e < 3; ++e) maxEdgeErr = std::fmax(maxEdgeErr, std::fabs(edgeDist(trueN, trueE, e) - Lstar));
+    }
+    std::printf("  maxEdgeErr=%.3fm maxRotErr=%.2fdeg maxCentroid=%.3fm\n", maxEdgeErr, maxRotErrDeg, maxCentroid);
+    return (maxEdgeErr < 0.05f) && (maxRotErrDeg < 5.0f) && (maxCentroid < 0.05f);
+}
+
+static bool test_14_slung_load_orbit_extreme_bias_and_pkt_loss() {
+    std::printf("[TEST 14] Slung-load 360 deg orbit: extreme B#47/C#33 EKF vel bias + 15%% pkt loss + Leader est sync\n");
+    const float Lstar = 1.35f, dt = 0.02f;
+    vrb::VrbTriEst estA{}, estB{}, estC{};
+    vrb::resetTriangleEstimateFromEdges(estA, Lstar, Lstar, Lstar, Lstar, 100U, 0.0f);
+    vrb::resetTriangleEstimateFromEdges(estB, Lstar, Lstar, Lstar, Lstar, 100U, 0.0f);
+    vrb::resetTriangleEstimateFromEdges(estC, Lstar, Lstar, Lstar, Lstar, 100U, 0.0f);
+    float trueN[3] = {estA.pN[0], estA.pN[1], estA.pN[2]};
+    float trueE[3] = {estA.pE[0], estA.pE[1], estA.pE[2]};
+    float velN[3] = {0}, velE[3] = {0};
+    float odomN[3] = {0}, odomE[3] = {0};
+    float prevOdomN[3] = {trueN[0], trueN[1], trueN[2]};
+    float prevOdomE[3] = {trueE[0], trueE[1], trueE[2]};
+    float odomVN[3] = {0}, odomVE[3] = {0};
+    float z[3] = {2.05f, 2.05f, 2.05f};
+    bool vOk[3] = {true, true, true}, zOk[3] = {true, true, true}, oOk[3] = {true, true, true};
+    uint16_t cnt[3] = {1, 1, 1};
+    const float tau[3] = {0.20f, 0.12f, 0.18f};
+    // Extreme slung-load EKF3 velocity bias from B#47/C#33 (22.8 m fake divergence in 34s!)
+    const float biasN[3] = {+0.27f, 0.0f, -0.40f};
+    const float biasE[3] = {+0.16f, 0.0f, +0.17f};
+
+    vrb::VrbRampState ramp{};
+    ramp.target_L = Lstar;
+    ramp.target_z = 2.05f;
+
+    float maxEdgeErr = 0.0f, minEdge = 9.0f, maxRotErrDeg = 0.0f, maxSyncDiff = 0.0f;
+    g_rng = 99991U;
+    const int steps = 2000; // 40 s (~360 deg orbit + settle)
+    for (int k = 1; k <= steps; ++k) {
+        const float t = k * dt;
+        const uint32_t now = 100U + static_cast<uint32_t>(k * 20);
+        const float omegaDes = (t < 24.5f) ? vrb::kOmegaMax : 0.0f;
+        if (k % 2 == 0) {
+            const float dtO = 2.0f * dt;
+            const float aO = dtO / (0.08f + dtO);
+            for (int i = 0; i < 3; ++i) {
+                if (rnd01() < 0.15f) continue; // 15% peer packet loss
+                odomVN[i] += aO * (((trueN[i] - prevOdomN[i]) / dtO) - odomVN[i]);
+                odomVE[i] += aO * (((trueE[i] - prevOdomE[i]) / dtO) - odomVE[i]);
+                prevOdomN[i] = trueN[i];
+                prevOdomE[i] = trueE[i];
+                odomN[i] = trueN[i];
+                odomE[i] = trueE[i];
+            }
+        }
+        float measVN[3], measVE[3];
+        for (int i = 0; i < 3; ++i) { measVN[i] = velN[i] + biasN[i]; measVE[i] = velE[i] + biasE[i]; }
+        float eM[3] = {edgeDist(trueN, trueE, 0), edgeDist(trueN, trueE, 1), edgeDist(trueN, trueE, 2)};
+        bool eOk[3] = {true, true, true};
+        if (k % 5 == 0) {
+            for (int e = 0; e < 3; ++e) {
+                if (rnd01() < 0.15f) continue;
+                cnt[e]++;
+                eM[e] += 0.02f * rndn();
+            }
+        }
+        vrb::stepFleetRamp(ramp, 0.0f, 0.0f, omegaDes, Lstar, 2.05f, false, 0.0f, dt);
+        // Leader A updates authoritative estimator (even if raw vel is extreme-biased, odom overrides it)
+        vrb::updateTriangleEstimate(estA, measVN, measVE, vOk, eM, cnt, eOk, now, dt, Lstar, odomN, odomE, oOk);
+        const float syncE[3] = {estA.lastAcceptedM[0], estA.lastAcceptedM[1], estA.lastAcceptedM[2]};
+        // Followers B & C mirror Leader A estimate
+        vrb::applyAuthoritativeEstimate(estB, estA.pN, estA.pE, syncE, estA.uwb_tri_valid, estA.stopTooClose, estA.shapeLocked, false);
+        vrb::applyAuthoritativeEstimate(estC, estA.pN, estA.pE, syncE, estA.uwb_tri_valid, estA.stopTooClose, estA.shapeLocked, false);
+
+        for (int i = 0; i < 3; ++i) {
+            maxSyncDiff = std::fmax(maxSyncDiff, std::hypotf(estB.pN[i] - estA.pN[i], estB.pE[i] - estA.pE[i]));
+            maxSyncDiff = std::fmax(maxSyncDiff, std::hypotf(estC.pN[i] - estA.pN[i], estC.pE[i] - estA.pE[i]));
+        }
+        // Firmware feeds bias-free odomVN/odomVE (from LOCAL_POSITION_NED.x/y) to computeNodeCommand
+        const vrb::VrbNodeOut outC = vrb::computeNodeCommand(0, estC, odomVN, odomVE, vOk, z, zOk,
+                                                            ramp.v_fleet_n, ramp.v_fleet_e, ramp.theta_orbit, ramp.omega_orbit,
+                                                            ramp.g_ref_n, ramp.g_ref_e, ramp.target_L, ramp.dL_dt, ramp.target_z,
+                                                            false, 0.0f, 0.0f, 1.2f, dt);
+        const vrb::VrbNodeOut outA = vrb::computeNodeCommand(1, estA, odomVN, odomVE, vOk, z, zOk,
+                                                            ramp.v_fleet_n, ramp.v_fleet_e, ramp.theta_orbit, ramp.omega_orbit,
+                                                            ramp.g_ref_n, ramp.g_ref_e, ramp.target_L, ramp.dL_dt, ramp.target_z,
+                                                            false, 0.0f, 0.0f, 1.2f, dt);
+        const vrb::VrbNodeOut outB = vrb::computeNodeCommand(2, estB, odomVN, odomVE, vOk, z, zOk,
+                                                            ramp.v_fleet_n, ramp.v_fleet_e, ramp.theta_orbit, ramp.omega_orbit,
+                                                            ramp.g_ref_n, ramp.g_ref_e, ramp.target_L, ramp.dL_dt, ramp.target_z,
+                                                            false, 0.0f, 0.0f, 1.2f, dt);
+        const float cmdN[3] = {outC.vx_n, outA.vx_n, outB.vx_n};
+        const float cmdE[3] = {outC.vy_e, outA.vy_e, outB.vy_e};
+        for (int i = 0; i < 3; ++i) {
+            const float a = 1.0f - std::exp(-dt / tau[i]);
+            velN[i] += a * (cmdN[i] - velN[i]);
+            velE[i] += a * (cmdE[i] - velE[i]);
+            trueN[i] += velN[i] * dt;
+            trueE[i] += velE[i] * dt;
+        }
+        const float cN = (trueN[0] + trueN[1] + trueN[2]) / 3.0f;
+        const float cE = (trueE[0] + trueE[1] + trueE[2]) / 3.0f;
+        const float realPhi = std::atan2(trueE[0] - cE, trueN[0] - cN);
+        maxRotErrDeg = std::fmax(maxRotErrDeg, std::fabs(vrb::wrapPi(realPhi - ramp.theta_orbit)) * 57.29578f);
+        for (int e = 0; e < 3; ++e) {
+            const float d = edgeDist(trueN, trueE, e);
+            minEdge = std::fmin(minEdge, d);
+            maxEdgeErr = std::fmax(maxEdgeErr, std::fabs(d - Lstar));
+        }
+    }
+    std::printf("  minEdge=%.3fm maxEdgeErr=%.3fm maxRotErr=%.2fdeg maxSyncDiff=%.5fm\n",
+                minEdge, maxEdgeErr, maxRotErrDeg, maxSyncDiff);
+    return (minEdge > 1.25f) && (maxEdgeErr < 0.05f) && (maxRotErrDeg < 5.0f) && (maxSyncDiff < 1e-5f);
+}
+
+static bool test_15_slant_range_projection_landing_desync() {
+    std::printf("[TEST 15] 3D->2D slant-range projection during landing height desync (zA=2.2m, zB=zC=0.2m)\n");
+    const float hWide = vrb::projectSlantEdgeToHoriz(2.50f, 2.20f, true, 0.20f, true);
+    const float hStacked = vrb::projectSlantEdgeToHoriz(2.02f, 2.20f, true, 0.20f, true);
+    const float hFallback = vrb::projectSlantEdgeToHoriz(1.45f, 2.20f, false, 0.20f, true);
+    vrb::VrbTriEst est{};
+    vrb::resetTriangleEstimateFromEdges(est, hWide, hWide, 1.50f, 1.50f, 100U, 0.0f);
+    vrb::VrbTriEst estClose{};
+    vrb::resetTriangleEstimateFromEdges(estClose, hStacked, hStacked, 1.50f, 1.50f, 100U, 0.0f);
+    std::printf("  hWide=%.3fm (expect 1.500) hStacked=%.3fm (expect <=0.300) hFallback=%.3fm stopClose=%d\n",
+                hWide, hStacked, hFallback, estClose.stopTooClose ? 1 : 0);
+    return (std::fabs(hWide - 1.50f) < 0.005f) && (hStacked <= 0.30f) &&
+           (std::fabs(hFallback - 1.45f) < 1e-4f) && estClose.stopTooClose;
+}
+
 int main() {
     const bool ok1 = test_1_unequal_initial_triangle();
     const bool ok2 = test_2_orbit_with_ch4_jitter_and_flow_lag();
@@ -849,12 +1040,16 @@ int main() {
     const bool ok9 = test_9_crash_replay_anti_collision();
     const bool ok10 = test_10_reseed_from_nominal_fallback();
     const bool ok11 = test_11_valid_edges_bounded_shrink();
-    std::printf("\nSUMMARY: T1=%s T2=%s T3=%s T4=%s T5=%s T6=%s T7=%s T8=%s T9=%s T10=%s T11=%s\n",
+    const bool ok13 = test_13_orbit_odom_vs_ekf_vel_bias();
+    const bool ok14 = test_14_slung_load_orbit_extreme_bias_and_pkt_loss();
+    const bool ok15 = test_15_slant_range_projection_landing_desync();
+    std::printf("\nSUMMARY: T1=%s T2=%s T3=%s T4=%s T5=%s T6=%s T7=%s T8=%s T9=%s T10=%s T11=%s T13=%s T14=%s T15=%s\n",
                 ok1 ? "PASS" : "FAIL", ok2 ? "PASS" : "FAIL",
                 ok3 ? "PASS" : "FAIL", ok4 ? "PASS" : "FAIL",
                 ok5 ? "PASS" : "FAIL", ok6 ? "PASS" : "FAIL",
                 ok7 ? "PASS" : "FAIL", ok8 ? "PASS" : "FAIL",
                 ok9 ? "PASS" : "FAIL",
-                ok10 ? "PASS" : "FAIL", ok11 ? "PASS" : "FAIL");
-    return (ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10 && ok11) ? 0 : 1;
+                ok10 ? "PASS" : "FAIL", ok11 ? "PASS" : "FAIL",
+                ok13 ? "PASS" : "FAIL", ok14 ? "PASS" : "FAIL", ok15 ? "PASS" : "FAIL");
+    return (ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10 && ok11 && ok13 && ok14 && ok15) ? 0 : 1;
 }

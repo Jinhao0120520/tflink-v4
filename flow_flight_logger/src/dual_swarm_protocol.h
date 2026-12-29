@@ -36,6 +36,13 @@ enum VrbCmdFlags : uint8_t {
     kVrbScaleEn = 1U << 6,
 };
 
+enum VrbEstFlags : uint8_t {
+    kVrbEstInit = 1U << 0,
+    kVrbEstTriValid = 1U << 1,
+    kVrbEstStopClose = 1U << 2,
+    kVrbEstShapeLocked = 1U << 3,
+};
+
 enum VrbPeerFlags : uint8_t {
     kPeerArmed = 1U << 0,
     kPeerGuided = 1U << 1,
@@ -177,6 +184,10 @@ struct VrbFleetCmdPkt {
     float theta_orbit_rad;     // Authoritative cumulative orbit angle from Leader A (rad, +CW)
     float g_ref_n_m;           // Authoritative fleet centroid target North (m)
     float g_ref_e_m;           // Authoritative fleet centroid target East (m)
+    float est_pN[3];           // Leader A authoritative vertex North (0=C, 1=A, 2=B)
+    float est_pE[3];           // Leader A authoritative vertex East (0=C, 1=A, 2=B)
+    float est_edge_m[3];       // Leader A authoritative horizontal filtered UWB edges (0=AB, 1=AC, 2=BC)
+    uint8_t est_flags;         // VrbEstFlags bitmask
 };
 static_assert(sizeof(VrbFleetCmdPkt) <= 250, "VrbFleetCmdPkt exceeds ESP-NOW MTU");
 
@@ -200,6 +211,8 @@ struct VrbPeerStatePkt {
     uint16_t ab_cnt;           // Monotonic filtered sample counter for A<->B edge
     uint16_t ac_cnt;           // Monotonic filtered sample counter for A<->C edge
     uint16_t bc_cnt;           // Monotonic filtered sample counter for B<->C edge
+    float odom_n_m;            // Continuous takeoff-frame EKF position North (bias-free)
+    float odom_e_m;            // Continuous takeoff-frame EKF position East (bias-free)
 };
 static_assert(sizeof(VrbPeerStatePkt) <= 250, "VrbPeerStatePkt exceeds ESP-NOW MTU");
 

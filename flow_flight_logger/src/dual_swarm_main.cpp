@@ -360,6 +360,14 @@ static bool g_lidarZeroed = false;
 static float g_velNm = 0.0f;
 static float g_velEm = 0.0f;
 static float g_velDm = 0.0f;
+static bool g_hasPrevLocalPos = false;
+static float g_prevPosNm = 0.0f;
+static float g_prevPosEm = 0.0f;
+static uint32_t g_prevLocalPosMs = 0U;
+static float g_odomN = 0.0f;
+static float g_odomE = 0.0f;
+static float g_odomVxN = 0.0f;
+static float g_odomVyE = 0.0f;
 static float g_yawAtArmRad = 0.0f;
 static bool g_yawArmLatched = false;
 static uint16_t g_rcApplied[8] = {};
@@ -379,7 +387,7 @@ static float g_horizDistM = NAN;
 
 constexpr float kGuardHystM = 0.10f;
 constexpr uint16_t kRcDeadbandUs = 20U;
-constexpr float MAX_INDOOR_CEILING_M = 2.00f;
+constexpr float MAX_INDOOR_CEILING_M = 2.35f;
 static uint32_t g_lastAnyUwbValidMs = 0;
 
 // Gentle closed-loop formation controller using raw absolute LiDAR
@@ -946,7 +954,45 @@ static void seedVrbStateOnEnable(uint32_t now) {
     vrb::resetTriangleEstimate(g_vrbTriEst, g_vrbTargetLM);
 }
 
-static void gatherBestFilteredEdges(uint32_t now, float edgeM[3], uint16_t edgeCnt[3], bool edgeOk[3]) {
+static void gatherVrbPeerInputs(uint32_t now, int selfIdx, float zSelfCorr, bool lidarFresh,
+                                float odomN[3], float odomE[3], bool odomOk[3],
+                                float vx[3], float vy[3], bool velOk[3],
+                                float zCorr[3], bool zOk[3],
+                                float yawDelta[3], bool yawOk[3]) {
+    for (int i = 0; i < 3; ++i) {
+        odomN[i] = 0.0f; odomE[i] = 0.0f; odomOk[i] = false;
+        vx[i] = 0.0f; vy[i] = 0.0f; velOk[i] = false;
+        zCorr[i] = 0.0f; zOk[i] = false;
+        yawDelta[i] = 0.0f; yawOk[i] = false;
+        if (i == selfIdx) {
+            const bool posFresh = (g_lastLocalPosMs != 0U) && (now - g_lastLocalPosMs <= 600U);
+            odomN[i] = g_odomN;
+            odomE[i] = g_odomE;
+            odomOk[i] = posFresh;
+            vx[i] = g_odomVxN;
+            vy[i] = g_odomVyE;
+            velOk[i] = posFresh;
+            zCorr[i] = zSelfCorr;
+            zOk[i] = lidarFresh;
+            yawDelta[i] = getLocalYawDeltaRad(now, yawOk[i]);
+        } else if (g_vrbPeerRxMs[i] != 0U && (now - g_vrbPeerRxMs[i] <= 600U)) {
+            const bool flowFresh = (g_vrbPeers[i].flags & dual_swarm::kPeerFlowOk) != 0U;
+            odomN[i] = g_vrbPeers[i].odom_n_m;
+            odomE[i] = g_vrbPeers[i].odom_e_m;
+            odomOk[i] = flowFresh && std::isfinite(odomN[i]) && std::isfinite(odomE[i]);
+            vx[i] = g_vrbPeers[i].vx_n_ms;
+            vy[i] = g_vrbPeers[i].vy_e_ms;
+            velOk[i] = flowFresh;
+            zCorr[i] = g_vrbPeers[i].z_corr_m;
+            zOk[i] = (g_vrbPeers[i].flags & dual_swarm::kPeerLidarOk) != 0U;
+            yawDelta[i] = g_vrbPeers[i].yaw_delta_rad;
+            yawOk[i] = std::isfinite(yawDelta[i]);
+        }
+    }
+}
+
+static void gatherBestFilteredEdges(uint32_t now, float edgeM[3], uint16_t edgeCnt[3], bool edgeOk[3],
+                                    const float zCorr[3] = nullptr, const bool zOk[3] = nullptr) {
     for (int e = 0; e < 3; ++e) {
         edgeM[e] = NAN;
         edgeCnt[e] = 0U;
@@ -999,6 +1045,16 @@ static void gatherBestFilteredEdges(uint32_t now, float edgeM[3], uint16_t edgeC
         }
         if (peerFresh(g_uwbSnap.peer_ok_ms[1]) && std::isfinite(g_uwbSnap.peer_filt_m[1])) {
             edgeM[2] = g_uwbSnap.peer_filt_m[1]; edgeCnt[2] = static_cast<uint16_t>(g_uwbSnap.peer_ok_cnt[1] & 0xFFFFU); edgeOk[2] = true;
+        }
+    }
+    // Project 3D slant UWB ranges onto the horizontal plane using live LiDAR heights
+    if (zCorr != nullptr && zOk != nullptr) {
+        for (int e = 0; e < 3; ++e) {
+            if (edgeOk[e]) {
+                const int a = vrb::kEdgeA[e];
+                const int b = vrb::kEdgeB[e];
+                edgeM[e] = vrb::projectSlantEdgeToHoriz(edgeM[e], zCorr[a], zOk[a], zCorr[b], zOk[b]);
+            }
         }
     }
 }
@@ -1291,6 +1347,32 @@ static void tickH7Uart(uint32_t now) {
             memcpy(&pe, pl + 8, sizeof(float));
             memcpy(&pd, pl + 12, sizeof(float));
             if (std::isfinite(pn) && std::isfinite(pe) && std::isfinite(pd)) {
+                if (!g_fcArmed) {
+                    g_odomN = 0.0f;
+                    g_odomE = 0.0f;
+                    g_odomVxN = 0.0f;
+                    g_odomVyE = 0.0f;
+                    g_hasPrevLocalPos = false;
+                } else if (g_hasPrevLocalPos) {
+                    const float dtO = static_cast<float>(now - g_prevLocalPosMs) * 0.001f;
+                    const float dnNed = pn - g_prevPosNm;
+                    const float deNed = pe - g_prevPosEm;
+                    if (dtO >= 0.01f && dtO <= 0.50f && hypotf(dnNed, deNed) <= 0.45f) {
+                        float dnTf = 0.0f, deTf = 0.0f;
+                        localNedToTakeoffFrame(dnNed, deNed, dnTf, deTf);
+                        g_odomN += dnTf;
+                        g_odomE += deTf;
+                        const float rawVn = dnTf / dtO;
+                        const float rawVe = deTf / dtO;
+                        const float aO = dtO / (0.08f + dtO);
+                        g_odomVxN += aO * (rawVn - g_odomVxN);
+                        g_odomVyE += aO * (rawVe - g_odomVyE);
+                    }
+                }
+                g_prevPosNm = pn;
+                g_prevPosEm = pe;
+                g_prevLocalPosMs = now;
+                g_hasPrevLocalPos = true;
                 g_posNm = pn;
                 g_posEm = pe;
                 g_posDm = pd;
@@ -1369,7 +1451,7 @@ static void tickH7Uart(uint32_t now) {
         if (now - g_lastLocalPosReqMs >= 3000U ||
             (g_lastLocalPosMs == 0 && now - g_lastLocalPosReqMs >= 1000U)) {
             g_lastLocalPosReqMs = now;
-            requestMsgInterval(32U, 100000.0f); // LOCAL_POSITION_NED at 10 Hz
+            requestMsgInterval(32U, 40000.0f); // LOCAL_POSITION_NED at 25 Hz (bias-free odom)
         }
         if (now - g_lastAttReqMs >= 3000U || (g_lastAttMs == 0 && now - g_lastAttReqMs >= 1000U)) {
             g_lastAttReqMs = now;
@@ -1706,9 +1788,23 @@ static void tickFollowerSwarm(uint32_t now, bool fcAlive) {
                 float targetRollTrim = 0.0f;
                 float targetPitchTrim = 0.0f;
                 if (sepLockAllowed) {
-                    const float hAB = (uwb_p2p::NODE == 6U) ? g_uwbHorizFiltM : g_leaderRx.uwb_filt_m;
-                    const float hAC = (uwb_p2p::NODE == 7U) ? g_uwbHorizFiltM : g_uwbAcFiltM;
-                    const float hBC = g_uwbBcFiltM;
+                    const bool peerCFresh = (g_vrbPeerRxMs[0] != 0U) && (now - g_vrbPeerRxMs[0] <= 600U) &&
+                                            ((g_vrbPeers[0].flags & dual_swarm::kPeerLidarOk) != 0U);
+                    const bool peerBFresh = (g_vrbPeerRxMs[2] != 0U) && (now - g_vrbPeerRxMs[2] <= 600U) &&
+                                            ((g_vrbPeers[2].flags & dual_swarm::kPeerLidarOk) != 0U);
+                    const float zA0 = fmaxf(0.0f, zA - g_lidarZeroM);
+                    const float zSelf0 = fmaxf(0.0f, zB - g_lidarZeroM);
+                    const float zC = (uwb_p2p::NODE == 7U) ? zSelf0 : (peerCFresh ? g_vrbPeers[0].z_corr_m : zSelf0);
+                    const bool zCOk = (uwb_p2p::NODE == 7U) ? lidarFresh : peerCFresh;
+                    const float zB0 = (uwb_p2p::NODE == 6U) ? zSelf0 : (peerBFresh ? g_vrbPeers[2].z_corr_m : zSelf0);
+                    const bool zBOk = (uwb_p2p::NODE == 6U) ? lidarFresh : peerBFresh;
+                    const float hAB = (uwb_p2p::NODE == 6U) ? g_uwbHorizFiltM
+                                                            : vrb::projectSlantEdgeToHoriz(g_leaderRx.uwb_filt_m, zA0, linkFresh, zB0, zBOk);
+                    const float hAC = (uwb_p2p::NODE == 7U) ? g_uwbHorizFiltM
+                                                            : vrb::projectSlantEdgeToHoriz(g_uwbAcFiltM, zA0, linkFresh, zC, zCOk);
+                    const float hBC = vrb::projectSlantEdgeToHoriz(g_uwbBcFiltM, zB0, zBOk, zC, zCOk);
+                    const bool heightDesync = (std::fabs(zA - zB) > 0.45f) ||
+                                              (zCOk && std::fabs(zA0 - zC) > 0.45f);
                     const bool triValid = (g_leaderRx.formation_mode == 1U) &&
                                           std::isfinite(hAB) && hAB > 0.25f &&
                                           std::isfinite(hAC) && hAC > 0.25f &&
@@ -1801,6 +1897,11 @@ static void tickFollowerSwarm(uint32_t now, bool fcAlive) {
                     } else {
                         // In 3-drone mode, if triangle UWB drops briefly, hold 0 trim so LOITER stays locked on tile.
                         g_sepTrimActive = false;
+                    }
+                    if (heightDesync) {
+                        // Suppress inward trim during large height desync (e.g., staggered landing)
+                        if (targetRollTrim > 0.0f) targetRollTrim = 0.0f;
+                        if (uwb_p2p::NODE == 7U && targetPitchTrim > 0.0f) targetPitchTrim = 0.0f;
                     }
                     if (g_guardState == static_cast<uint8_t>(dual_swarm::GuardState::HardHold)) {
                         // Block motion toward A (+Roll) for both B and C, and block backward (+Pitch) for front apex C.
@@ -2365,38 +2466,57 @@ static void dispatchVrbPending(bool fcAlive) {
         }
     }
 
-    // Gather symmetric peer states & best available filtered UWB triangle edges (with per-edge sample counters)
+    // Gather symmetric peer states & best available horizontal filtered UWB triangle edges
+    float odomN[3] = {0}, odomE[3] = {0};
+    bool odomOk[3] = {false, false, false};
     float vx[3] = {0}, vy[3] = {0}, zCorr[3] = {0}, yawDelta[3] = {0};
     bool velOk[3] = {false, false, false}, zOk[3] = {false, false, false}, yawOk[3] = {false, false, false};
-
-    for (int i = 0; i < 3; ++i) {
-        if (i == selfIdx) {
-            localNedToTakeoffFrame(g_velNm, g_velEm, vx[i], vy[i]);
-            velOk[i] = (g_lastLocalPosMs != 0) && (now - g_lastLocalPosMs <= 600U);
-            zCorr[i] = zSelfCorr;
-            zOk[i] = lidarFresh;
-            yawDelta[i] = getLocalYawDeltaRad(now, yawOk[i]);
-        } else if (g_vrbPeerRxMs[i] != 0 && (now - g_vrbPeerRxMs[i] <= 600U)) {
-            vx[i] = g_vrbPeers[i].vx_n_ms;
-            vy[i] = g_vrbPeers[i].vy_e_ms;
-            velOk[i] = (g_vrbPeers[i].flags & dual_swarm::kPeerFlowOk) != 0U;
-            zCorr[i] = g_vrbPeers[i].z_corr_m;
-            zOk[i] = (g_vrbPeers[i].flags & dual_swarm::kPeerLidarOk) != 0U;
-            yawDelta[i] = g_vrbPeers[i].yaw_delta_rad;
-            yawOk[i] = std::isfinite(yawDelta[i]);
-        }
-    }
-    float edgeM[3] = {NAN, NAN, NAN};
-    uint16_t edgeCnt[3] = {0U, 0U, 0U};
-    bool edgeOk[3] = {false, false, false};
-    gatherBestFilteredEdges(now, edgeM, edgeCnt, edgeOk);
+    gatherVrbPeerInputs(now, selfIdx, zSelfCorr, lidarFresh,
+                        odomN, odomE, odomOk, vx, vy, velOk, zCorr, zOk, yawDelta, yawOk);
 
     const float dtS = (g_vrbLastUpdateMs != 0 && now > g_vrbLastUpdateMs)
                           ? fminf(0.10f, static_cast<float>(now - g_vrbLastUpdateMs) * 0.001f)
                           : 0.02f;
-    g_vrbLastUpdateMs = now;
-
-    vrb::updateTriangleEstimate(g_vrbTriEst, vx, vy, velOk, edgeM, edgeCnt, edgeOk, now, dtS, g_vrbFleetCmd.target_L_m);
+    if (!uwb_p2p::IS_LEADER) {
+        g_vrbLastUpdateMs = now;
+        // Followers mirror Leader A's authoritative estimate when available (zero cross-drone divergence)
+        if (cmdFresh && (g_vrbFleetCmd.est_flags & dual_swarm::kVrbEstInit) != 0U) {
+            bool localStopClose = false;
+            auto localEdgeFresh = [&](uint32_t ms) { return ms != 0U && (now - ms <= 700U); };
+            if (uwb_p2p::NODE == 6U) {
+                if (localEdgeFresh(g_uwbSnap.peer_ok_ms[0]) && std::isfinite(g_uwbSnap.peer_filt_m[0])) {
+                    const float h = vrb::projectSlantEdgeToHoriz(g_uwbSnap.peer_filt_m[0], zCorr[1], zOk[1], zCorr[2], zOk[2]);
+                    if (h <= vrb::kStopSepM) localStopClose = true;
+                }
+                if (localEdgeFresh(g_uwbSnap.peer_ok_ms[2]) && std::isfinite(g_uwbSnap.peer_filt_m[2])) {
+                    const float h = vrb::projectSlantEdgeToHoriz(g_uwbSnap.peer_filt_m[2], zCorr[2], zOk[2], zCorr[0], zOk[0]);
+                    if (h <= vrb::kStopSepM) localStopClose = true;
+                }
+            } else if (uwb_p2p::NODE == 7U) {
+                if (localEdgeFresh(g_uwbSnap.peer_ok_ms[0]) && std::isfinite(g_uwbSnap.peer_filt_m[0])) {
+                    const float h = vrb::projectSlantEdgeToHoriz(g_uwbSnap.peer_filt_m[0], zCorr[1], zOk[1], zCorr[0], zOk[0]);
+                    if (h <= vrb::kStopSepM) localStopClose = true;
+                }
+                if (localEdgeFresh(g_uwbSnap.peer_ok_ms[1]) && std::isfinite(g_uwbSnap.peer_filt_m[1])) {
+                    const float h = vrb::projectSlantEdgeToHoriz(g_uwbSnap.peer_filt_m[1], zCorr[2], zOk[2], zCorr[0], zOk[0]);
+                    if (h <= vrb::kStopSepM) localStopClose = true;
+                }
+            }
+            vrb::applyAuthoritativeEstimate(
+                g_vrbTriEst, g_vrbFleetCmd.est_pN, g_vrbFleetCmd.est_pE, g_vrbFleetCmd.est_edge_m,
+                (g_vrbFleetCmd.est_flags & dual_swarm::kVrbEstTriValid) != 0U,
+                (g_vrbFleetCmd.est_flags & dual_swarm::kVrbEstStopClose) != 0U,
+                (g_vrbFleetCmd.est_flags & dual_swarm::kVrbEstShapeLocked) != 0U,
+                localStopClose);
+        } else {
+            float edgeM[3] = {NAN, NAN, NAN};
+            uint16_t edgeCnt[3] = {0U, 0U, 0U};
+            bool edgeOk[3] = {false, false, false};
+            gatherBestFilteredEdges(now, edgeM, edgeCnt, edgeOk, zCorr, zOk);
+            vrb::updateTriangleEstimate(g_vrbTriEst, vx, vy, velOk, edgeM, edgeCnt, edgeOk,
+                                        now, dtS, g_vrbFleetCmd.target_L_m, odomN, odomE, odomOk);
+        }
+    }
 
     const bool slungOn = (g_vrbFleetCmd.flags & dual_swarm::kVrbSlungLoad) != 0U;
     g_vrbLastOut = vrb::computeNodeCommand(
@@ -2487,8 +2607,13 @@ static void tickAirborneVrbSwitch(uint32_t now, bool fcAlive) {
 
         if (!g_vrbEnable && g_uwbTrimEnable && fcAlive && g_fcArmed && rcFresh &&
             !estop && !landSw && ch5Loiter && ch6Orbit && lidarFresh && zA >= 0.45f) {
+            float odomN[3] = {0}, odomE[3] = {0}; bool odomOk[3] = {false, false, false};
+            float vx[3] = {0}, vy[3] = {0}, zCorr[3] = {0}, yawDelta[3] = {0};
+            bool velOk[3] = {false, false, false}, zOk[3] = {false, false, false}, yawOk[3] = {false, false, false};
+            gatherVrbPeerInputs(now, vrb::nodeToVertex(uwb_p2p::NODE), fmaxf(0.0f, g_rangeM - g_lidarZeroM), lidarFresh,
+                                odomN, odomE, odomOk, vx, vy, velOk, zCorr, zOk, yawDelta, yawOk);
             float eM[3] = {NAN, NAN, NAN}; uint16_t eC[3] = {0, 0, 0}; bool eOk[3] = {false, false, false};
-            gatherBestFilteredEdges(now, eM, eC, eOk);
+            gatherBestFilteredEdges(now, eM, eC, eOk, zCorr, zOk);
             // Always latch real average side length when all 3 filtered edges are valid (ignore CH8 until pilot moves it >=40 us)
             const bool triInitOk = eOk[0] && eOk[1] && eOk[2] && vrb::triangleInequalityOk(eM[0], eM[1], eM[2], 0.05f);
             if (triInitOk) {
@@ -2587,6 +2712,11 @@ static void tickVrbSwarm(uint32_t now, bool fcAlive) {
     const bool fcYawFresh = (g_fcYawMs != 0U) && (now - g_fcYawMs <= 600U);
     if (!g_fcArmed) {
         g_yawArmLatched = false;
+        g_odomN = 0.0f;
+        g_odomE = 0.0f;
+        g_odomVxN = 0.0f;
+        g_odomVyE = 0.0f;
+        g_hasPrevLocalPos = false;
     } else if (!g_yawArmLatched && fcYawFresh) {
         g_yawArmLatched = true;
         g_yawAtArmRad = g_fcYawRad;
@@ -2621,7 +2751,10 @@ static void tickVrbSwarm(uint32_t now, bool fcAlive) {
         pp.cam_pid_short = (g_camPid == 0x3660U) ? 0x36U : ((g_camPid == 0x2640U) ? 0x26U : 0U);
         pp.z_corr_m = lidarFresh ? fmaxf(0.0f, g_rangeM - g_lidarZeroM) : 0.0f;
         pp.vz_ms = -g_velDm;
-        localNedToTakeoffFrame(g_velNm, g_velEm, pp.vx_n_ms, pp.vy_e_ms);
+        pp.vx_n_ms = g_odomVxN;
+        pp.vy_e_ms = g_odomVyE;
+        pp.odom_n_m = g_odomN;
+        pp.odom_e_m = g_odomE;
         bool yawOkSelf = false;
         pp.yaw_delta_rad = getLocalYawDeltaRad(now, yawOkSelf);
         pp.d_ab_m = NAN;
@@ -2776,21 +2909,37 @@ static void tickVrbSwarm(uint32_t now, bool fcAlive) {
                 vEDes = g_vrbExtVe;
             }
         }
+        // Gather peer states & horizontal edges, run authoritative estimator on Leader A BEFORE broadcast
+        const bool lidarFreshL = (g_lastRangeMs != 0U) && (now - g_lastRangeMs <= 600U);
+        const float zSelfCorrL = lidarFreshL ? fmaxf(0.0f, g_rangeM - g_lidarZeroM) : 0.0f;
+        float odomN[3] = {0}, odomE[3] = {0}; bool odomOk[3] = {false, false, false};
+        float vx[3] = {0}, vy[3] = {0}, zCorr[3] = {0}, yawDelta[3] = {0};
+        bool velOk[3] = {false, false, false}, zOk[3] = {false, false, false}, yawOk[3] = {false, false, false};
+        gatherVrbPeerInputs(now, selfIdx, zSelfCorrL, lidarFreshL,
+                            odomN, odomE, odomOk, vx, vy, velOk, zCorr, zOk, yawDelta, yawOk);
+        float edgeM[3] = {NAN, NAN, NAN}; uint16_t edgeCnt[3] = {0, 0, 0}; bool edgeOk[3] = {false, false, false};
+        gatherBestFilteredEdges(now, edgeM, edgeCnt, edgeOk, zCorr, zOk);
+
         // Late-latch real average side length when all 3 edges first become valid (prevents CH8=965 snap-in)
         if (g_vrbAirAuto && !g_vrbSideLatched && !g_ch8VrbMoved) {
-            float eM[3] = {NAN, NAN, NAN}; uint16_t eC[3] = {0, 0, 0}; bool eOk[3] = {false, false, false};
-            gatherBestFilteredEdges(now, eM, eC, eOk);
-            if (eOk[0] && eOk[1] && eOk[2] && vrb::triangleInequalityOk(eM[0], eM[1], eM[2], 0.05f)) {
-                g_vrbTargetLM = vrb::clampf((eM[0] + eM[1] + eM[2]) / 3.0f, vrb::kLMin, vrb::kLMax);
+            if (edgeOk[0] && edgeOk[1] && edgeOk[2] && vrb::triangleInequalityOk(edgeM[0], edgeM[1], edgeM[2], 0.05f)) {
+                g_vrbTargetLM = vrb::clampf((edgeM[0] + edgeM[1] + edgeM[2]) / 3.0f, vrb::kLMin, vrb::kLMax);
                 g_vrbRamp.target_L = g_vrbTargetLM;
                 g_vrbRamp.dL_dt = 0.0f;
                 g_vrbSideLatched = true;
                 if (!g_vrbTriEst.uwb_tri_valid) {
-                    vrb::resetTriangleEstimateFromEdges(g_vrbTriEst, eM[0], eM[1], eM[2],
+                    vrb::resetTriangleEstimateFromEdges(g_vrbTriEst, edgeM[0], edgeM[1], edgeM[2],
                                                         g_vrbTargetLM, now, g_vrbRamp.theta_orbit);
                 }
             }
         }
+        const float dtEstS = (g_vrbLastUpdateMs != 0 && now > g_vrbLastUpdateMs)
+                                 ? fminf(0.10f, static_cast<float>(now - g_vrbLastUpdateMs) * 0.001f)
+                                 : dtS;
+        g_vrbLastUpdateMs = now;
+        vrb::updateTriangleEstimate(g_vrbTriEst, vx, vy, velOk, edgeM, edgeCnt, edgeOk,
+                                    now, dtEstS, g_vrbRamp.target_L, odomN, odomE, odomOk);
+
         const bool triSafe = g_vrbTriEst.uwb_tri_valid && !g_vrbTriEst.stopTooClose;
         if (!triSafe) {
             vNDes = 0.0f;
@@ -2831,6 +2980,17 @@ static void tickVrbSwarm(uint32_t now, bool fcAlive) {
         cp.theta_orbit_rad = g_vrbRamp.theta_orbit;
         cp.g_ref_n_m = g_vrbRamp.g_ref_n;
         cp.g_ref_e_m = g_vrbRamp.g_ref_e;
+        for (int i = 0; i < 3; ++i) {
+            cp.est_pN[i] = g_vrbTriEst.pN[i];
+            cp.est_pE[i] = g_vrbTriEst.pE[i];
+            cp.est_edge_m[i] = g_vrbTriEst.edgeAccepted[i] ? g_vrbTriEst.lastAcceptedM[i] : NAN;
+        }
+        uint8_t ef = 0U;
+        if (g_vrbTriEst.initialized) ef |= dual_swarm::kVrbEstInit;
+        if (g_vrbTriEst.uwb_tri_valid) ef |= dual_swarm::kVrbEstTriValid;
+        if (g_vrbTriEst.stopTooClose) ef |= dual_swarm::kVrbEstStopClose;
+        if (g_vrbTriEst.shapeLocked) ef |= dual_swarm::kVrbEstShapeLocked;
+        cp.est_flags = ef;
 
         g_vrbFleetCmd = cp;
         g_hasVrbFleetCmd = true;
