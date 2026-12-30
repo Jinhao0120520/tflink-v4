@@ -44,8 +44,8 @@ static float edgeDist(const float pN[3], const float pE[3], int e) {
 }
 
 static bool test_1_unequal_initial_triangle() {
-    std::printf("[TEST 1] Unequal initial triangle (AB=1.25, AC=0.95, BC=1.10) -> L*=1.10m lock\n");
-    const float dAB0 = 1.25f, dAC0 = 0.95f, dBC0 = 1.10f;
+    std::printf("[TEST 1] Unequal initial triangle (AB=1.40, AC=1.10, BC=1.25) -> L*=1.25m lock\n");
+    const float dAB0 = 1.40f, dAC0 = 1.10f, dBC0 = 1.25f;
     const float Lstar = (dAB0 + dAC0 + dBC0) / 3.0f;
     const float dt = 0.02f;
 
@@ -116,7 +116,7 @@ static bool test_1_unequal_initial_triangle() {
 
 static bool test_2_orbit_with_ch4_jitter_and_flow_lag() {
     std::printf("[TEST 2] 360 deg slow CW + CCW orbit with +-60us 2Hz CH4 jitter & 10Hz lagged flow\n");
-    const float Lstar = 1.15f;
+    const float Lstar = 1.25f;
     const float dt = 0.02f;
     vrb::VrbTriEst est{};
     vrb::resetTriangleEstimate(est, Lstar);
@@ -195,8 +195,8 @@ static bool test_2_orbit_with_ch4_jitter_and_flow_lag() {
             ramp.target_L, ramp.dL_dt, ramp.target_z,
             false, 0.0f, 0.0f, 1.2f, dt);
 
-        // Verify zero accel FF in velocity-only mode
-        if (outC.afx_n != 0.0f || outC.afy_e != 0.0f || outC.afz_d != 0.0f) return false;
+        // Verify smooth bounded accel FF in v5.5 (0x0407) mode and zero vertical accel FF
+        if (std::hypotf(outC.afx_n, outC.afy_e) > vrb::kAccFfMax + 1e-4f || outC.afz_d != 0.0f) return false;
 
         const float cAccel = (outC.vy_e - prevCECmd) / dt;
         prevCECmd = outC.vy_e;
@@ -226,13 +226,13 @@ static bool test_2_orbit_with_ch4_jitter_and_flow_lag() {
     }
     std::printf("  maxCentroidDrift=%.4fm maxEdgeErr=%.4fm maxCSlew=%.3fm/s^2 steadyCAccelFlips=%d finalTheta=%.1fdeg\n",
                 maxCentroidDrift, maxEdgeErr, maxCSlew, cAccelFlips, ramp.theta_orbit * 57.29578f);
-    return (maxCentroidDrift < 0.08f) && (maxEdgeErr < 0.06f) && (maxCSlew <= 0.701f) && (cAccelFlips <= 2);
+    return (maxCentroidDrift < 0.08f) && (maxEdgeErr < 0.06f) && (maxCSlew <= 0.551f) && (cAccelFlips <= 2);
 }
 
 static bool test_3_four_sample_spike_rejection() {
     std::printf("[TEST 3] VRB v5.3 Huber robust kernel: +0.55m down-weighted, single +1.20m rejected, 2nd accepted\n");
     vrb::VrbTriEst est{};
-    vrb::resetTriangleEstimateFromEdges(est, 1.00f, 1.00f, 1.00f, 1.00f, 100U);
+    vrb::resetTriangleEstimateFromEdges(est, 1.20f, 1.20f, 1.20f, 1.20f, 100U);
     const float pN0[3] = {est.pN[0], est.pN[1], est.pN[2]};
     const float pE0[3] = {est.pE[0], est.pE[1], est.pE[2]};
     const float zero[3] = {0, 0, 0};
@@ -242,8 +242,8 @@ static bool test_3_four_sample_spike_rejection() {
 
     // Part A: Single +1.20m extreme glitch (> kEdgeGlitchGateM = 0.65m) must be rejected completely
     cnt[2]++;
-    float eGlitch[3] = {1.00f, 1.00f, 2.20f};
-    vrb::updateTriangleEstimate(est, zero, zero, vOk, eGlitch, cnt, eOk, 200U, 0.02f, 1.00f);
+    float eGlitch[3] = {1.20f, 1.20f, 2.40f};
+    vrb::updateTriangleEstimate(est, zero, zero, vOk, eGlitch, cnt, eOk, 200U, 0.02f, 1.20f);
     for (int i = 0; i < 3; ++i) {
         if (std::fabs(est.pN[i] - pN0[i]) > 1e-6f || std::fabs(est.pE[i] - pE0[i]) > 1e-6f) {
             std::printf("  FAIL: single +1.20m glitch disturbed state!\n");
@@ -253,8 +253,8 @@ static bool test_3_four_sample_spike_rejection() {
 
     // Part B: Single +0.55m multipath spike must be Huber-bounded (small perturbation <= 0.06m/vertex)
     cnt[2]++;
-    float eSpike[3] = {1.00f, 1.00f, 1.55f};
-    vrb::updateTriangleEstimate(est, zero, zero, vOk, eSpike, cnt, eOk, 300U, 0.02f, 1.00f);
+    float eSpike[3] = {1.20f, 1.20f, 1.75f};
+    vrb::updateTriangleEstimate(est, zero, zero, vOk, eSpike, cnt, eOk, 300U, 0.02f, 1.20f);
     float maxVtxMove = 0.0f;
     for (int i = 0; i < 3; ++i) {
         maxVtxMove = std::fmax(maxVtxMove, std::hypotf(est.pN[i] - pN0[i], est.pE[i] - pE0[i]));
@@ -263,26 +263,26 @@ static bool test_3_four_sample_spike_rejection() {
 
     // Part C: 2 consecutive consistent extreme samples (+1.20m) confirm & Huber-step symmetrically
     vrb::VrbTriEst est2{};
-    vrb::resetTriangleEstimateFromEdges(est2, 1.00f, 1.00f, 1.00f, 1.00f, 100U);
+    vrb::resetTriangleEstimateFromEdges(est2, 1.20f, 1.20f, 1.20f, 1.20f, 100U);
     uint16_t cnt2[3] = {10, 10, 10};
     cnt2[2]++;
-    vrb::updateTriangleEstimate(est2, zero, zero, vOk, eGlitch, cnt2, eOk, 200U, 0.02f, 1.00f);
+    vrb::updateTriangleEstimate(est2, zero, zero, vOk, eGlitch, cnt2, eOk, 200U, 0.02f, 1.20f);
     cnt2[2]++;
-    vrb::updateTriangleEstimate(est2, zero, zero, vOk, eGlitch, cnt2, eOk, 300U, 0.02f, 1.00f);
+    vrb::updateTriangleEstimate(est2, zero, zero, vOk, eGlitch, cnt2, eOk, 300U, 0.02f, 1.20f);
     const float dAfterConfirm = edgeDist(est2.pN, est2.pE, 2);
     const float cDrift = std::hypotf((est2.pN[0] + est2.pN[1] + est2.pN[2]) / 3.0f,
                                      (est2.pE[0] + est2.pE[1] + est2.pE[2]) / 3.0f);
     std::printf("  +1.20m glitch: delta=0.000m | +0.55m Huber: vtxMove=%.3fm BC=%.3fm | 2nd confirm: BC=%.3fm cDrift=%.6fm\n",
                 maxVtxMove, dAfterSpike, dAfterConfirm, cDrift);
-    return (maxVtxMove < 0.06f) && (dAfterSpike > 1.05f && dAfterSpike < 1.12f) &&
-           (dAfterConfirm > 1.05f && dAfterConfirm < 1.12f) && (cDrift < 1e-5f);
+    return (maxVtxMove < 0.06f) && (dAfterSpike > 1.25f && dAfterSpike < 1.32f) &&
+           (dAfterConfirm > 1.25f && dAfterConfirm < 1.32f) && (cDrift < 1e-5f);
 }
 
 static bool test_4_descent_keeps_equal_triangle() {
     std::printf("[TEST 4] Controlled descent (1.0m -> 0.35m) keeps all 3 edges equal\n");
-    const float Lstar = 1.10f, dt = 0.02f;
+    const float Lstar = 1.25f, dt = 0.02f;
     vrb::VrbTriEst est{};
-    vrb::resetTriangleEstimateFromEdges(est, 1.10f, 1.10f, 1.10f, Lstar, 100U);
+    vrb::resetTriangleEstimateFromEdges(est, 1.25f, 1.25f, 1.25f, Lstar, 100U);
     float trueN[3] = {est.pN[0], est.pN[1], est.pN[2]};
     float trueE[3] = {est.pE[0], est.pE[1], est.pE[2]};
     float velN[3] = {0}, velE[3] = {0};
@@ -323,19 +323,19 @@ static bool test_4_descent_keeps_equal_triangle() {
 }
 
 static bool test_5_missing_bc_and_too_close_veto() {
-    std::printf("[TEST 5] Missing BC edge & <0.70m proximity veto stops orbit immediately\n");
-    const float Lstar = 1.00f, dt = 0.02f;
+    std::printf("[TEST 5] Missing BC edge & <0.88m proximity veto stops orbit immediately\n");
+    const float Lstar = 1.25f, dt = 0.02f;
     vrb::VrbTriEst est{};
-    vrb::resetTriangleEstimateFromEdges(est, 1.00f, 1.00f, 1.00f, Lstar, 100U);
+    vrb::resetTriangleEstimateFromEdges(est, 1.25f, 1.25f, 1.25f, Lstar, 100U);
     const float zero[3] = {0, 0, 0};
     const float z[3] = {1.0f, 1.0f, 1.0f};
     const bool vOk[3] = {true, true, true}, zOk[3] = {true, true, true};
     // Case A: BC goes missing past 1500 ms -> uwb_tri_valid becomes false -> orbit velocity decays to 0
     uint16_t cnt[3] = {1, 1, 1};
-    for (int k = 1; k <= 125; ++k) { // 2.5 s so 1.5 s expiry + smooth 0.70 m/s^2 ramp-down to 0 both complete
+    for (int k = 1; k <= 125; ++k) { // 2.5 s so 1.5 s expiry + smooth 0.55 m/s^2 ramp-down to 0 both complete
         const uint32_t now = 100U + k * 20U;
         cnt[0]++; cnt[1]++;
-        float eM[3] = {1.00f, 1.00f, NAN};
+        float eM[3] = {1.25f, 1.25f, NAN};
         bool eOk[3] = {true, true, false};
         vrb::updateTriangleEstimate(est, zero, zero, vOk, eM, cnt, eOk, now, dt, Lstar);
         vrb::computeNodeCommand(0, est, zero, zero, vOk, z, zOk,
@@ -345,13 +345,13 @@ static bool test_5_missing_bc_and_too_close_veto() {
     const float spdMissing = std::hypotf(est.lastCmdN[0], est.lastCmdE[0]);
     const bool triInvalid = !est.uwb_tri_valid;
 
-    // Case B: 4 consecutive readings at 0.65m trigger stopTooClose -> orbit vetoed
+    // Case B: 4 consecutive readings at 0.82m (<= 0.88m kStopSepM) trigger stopTooClose -> orbit vetoed
     vrb::VrbTriEst est2{};
-    vrb::resetTriangleEstimateFromEdges(est2, 1.00f, 1.00f, 1.00f, Lstar, 100U);
+    vrb::resetTriangleEstimateFromEdges(est2, 1.25f, 1.25f, 1.25f, Lstar, 100U);
     uint16_t c2[3] = {1, 1, 1};
     for (int s = 1; s <= 4; ++s) {
         c2[2]++;
-        float eM[3] = {1.00f, 1.00f, 0.65f};
+        float eM[3] = {1.25f, 1.25f, 0.82f};
         bool eOk[3] = {true, true, true};
         vrb::updateTriangleEstimate(est2, zero, zero, vOk, eM, c2, eOk, 100U + s * 100U, dt, Lstar);
     }
@@ -368,7 +368,7 @@ static bool test_5_missing_bc_and_too_close_veto() {
 
 static bool test_6_rigid_body_coordinated_yaw_turn() {
     std::printf("[TEST 6] 360 deg CW+CCW rigid-body turn (3 independent nodes, A/B follow C, disturbance, chirality, veto)\n");
-    const float Lstar = 1.15f;
+    const float Lstar = 1.25f;
     const float dt = 0.02f;
     const float initTheta = 0.18f;
     vrb::VrbTriEst est[3]{};
@@ -518,7 +518,7 @@ static bool test_6_rigid_body_coordinated_yaw_turn() {
 
 static bool test_7_uwb_primary_resists_real_flow_bias() {
     std::printf("[TEST 7] UWB-primary anti-shrink under real B#40+C#26 flow bias (30s, 8Hz UWB)\n");
-    const float Lstar = 1.00f;
+    const float Lstar = 1.25f;
     const float dt = 0.02f;
     vrb::VrbTriEst est{};
     vrb::resetTriangleEstimateFromEdges(est, Lstar, Lstar, Lstar, Lstar, 100U, 0.0f);
@@ -573,12 +573,12 @@ static bool test_7_uwb_primary_resists_real_flow_bias() {
     const float rotDeg = std::atan2(trueE[0] - cE, trueN[0] - cN) * 57.29578f;
     std::printf("  under B#40+C#26 flow bias (30s): minEdge=%.3fm maxEdgeErr=%.3fm rotDrift=%+.1fdeg final=(AB=%.3f AC=%.3f BC=%.3f)\n",
                 minEdge, maxEdgeErr, rotDeg, edgeDist(trueN, trueE, 0), edgeDist(trueN, trueE, 1), edgeDist(trueN, trueE, 2));
-    return (minEdge > 0.96f) && (maxEdgeErr < 0.04f);
+    return (minEdge > 1.20f) && (maxEdgeErr < 0.04f);
 }
 
 static bool test_8_uwb_primary_resists_inward_tether_pull() {
     std::printf("[TEST 8] UWB-primary resists continuous inward tether pull (a_in=0.25m/s^2, ~0.2-0.3kg slung load)\n");
-    const float Lstar = 1.00f, dt = 0.02f;
+    const float Lstar = 1.25f, dt = 0.02f;
     vrb::VrbTriEst est{};
     vrb::resetTriangleEstimateFromEdges(est, Lstar, Lstar, Lstar, Lstar, 100U, 0.0f);
     float trueN[3] = {est.pN[0], est.pN[1], est.pN[2]};
@@ -618,12 +618,12 @@ static bool test_8_uwb_primary_resists_inward_tether_pull() {
     }
     std::printf("  under 0.25m/s^2 inward pull (15s): minEdge=%.3fm final=(AB=%.3f AC=%.3f BC=%.3f)\n",
                 minEdge, edgeDist(trueN, trueE, 0), edgeDist(trueN, trueE, 1), edgeDist(trueN, trueE, 2));
-    return (minEdge > 0.94f);
+    return (minEdge > 1.18f);
 }
 
 static bool test_9_crash_replay_anti_collision() {
     std::printf("[TEST 9] Crash replay (B#42/C#28): L0=1.65m, BC drop + +0.9m NLOS spikes, stopTooClose blocks inward\n");
-    const float L0 = 1.65f, targetL = 0.95f, dt = 0.02f;
+    const float L0 = 1.65f, targetL = 1.15f, dt = 0.02f;
     vrb::VrbTriEst est{};
     vrb::resetTriangleEstimateFromEdges(est, L0, L0, L0, targetL, 100U, 0.0f);
     float trueN[3] = {est.pN[0], est.pN[1], est.pN[2]};
@@ -675,14 +675,14 @@ static bool test_9_crash_replay_anti_collision() {
 
     // Part B: stopTooClose must strictly block inward pull even if lastAcceptedM > target_L
     vrb::VrbTriEst estStop{};
-    vrb::resetTriangleEstimateFromEdges(estStop, 0.65f, 0.65f, 0.65f, 0.95f, 100U, 0.0f);
+    vrb::resetTriangleEstimateFromEdges(estStop, 0.82f, 0.82f, 0.82f, 1.15f, 100U, 0.0f);
     estStop.lastAcceptedM[2] = 1.65f; // stale large BC reading
     estStop.stopTooClose = true;
     const float zero[3] = {0, 0, 0};
     vrb::VrbNodeOut outStop = vrb::computeNodeCommand(
         0, estStop, zero, zero, vOk, z, zOk,
         0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
-        0.95f, 0.0f, 0.94f, false, 0.0f, 0.0f, 1.2f, dt);
+        1.15f, 0.0f, 0.94f, false, 0.0f, 0.0f, 1.2f, dt);
     const float cStopN = (estStop.pN[0] + estStop.pN[1] + estStop.pN[2]) / 3.0f;
     const float cStopE = (estStop.pE[0] + estStop.pE[1] + estStop.pE[2]) / 3.0f;
     const float rCN = estStop.pN[0] - cStopN, rCE = estStop.pE[0] - cStopE;
@@ -690,14 +690,14 @@ static bool test_9_crash_replay_anti_collision() {
 
     std::printf("  minEdge=%.3fm maxInwardCmd=%.3fm/s stopTooClose_vRadC=%+.4fm/s\n",
                 minEdge, maxInwardCmd, vRadStop);
-    return (minEdge >= 0.85f) && (maxInwardCmd <= 0.16f) && (vRadStop >= -1e-4f);
+    return (minEdge >= 1.10f) && (maxInwardCmd <= 0.11f) && (vRadStop >= -1e-4f);
 }
 
 static bool test_10_reseed_from_nominal_fallback() {
-    std::printf("[TEST 10] Estimator started from 0.95m nominal fallback re-seeds to real 1.65m triangle on first complete UWB set\n");
+    std::printf("[TEST 10] Estimator started from 1.15m nominal fallback re-seeds to real 1.65m triangle on first complete UWB set\n");
     const float L0 = 1.65f, dt = 0.02f, theta = 0.30f;
     vrb::VrbTriEst est{};
-    vrb::resetTriangleEstimate(est, 0.95f, theta);
+    vrb::resetTriangleEstimate(est, 1.15f, theta);
     const float zero[3] = {0, 0, 0};
     const float z[3] = {0.94f, 0.94f, 0.94f};
     const bool vOk[3] = {true, true, true}, zOk[3] = {true, true, true};
@@ -722,8 +722,8 @@ static bool test_10_reseed_from_nominal_fallback() {
 }
 
 static bool test_11_valid_edges_bounded_shrink() {
-    std::printf("[TEST 11] All edges valid, real L=1.65m but target 0.95m (latch failed): shrink is rate-capped and stops above 0.85m\n");
-    const float L0 = 1.65f, targetL = 0.95f, dt = 0.02f;
+    std::printf("[TEST 11] All edges valid, real L=1.65m but target 1.15m: shrink is rate-capped and stops above 1.10m\n");
+    const float L0 = 1.65f, targetL = 1.15f, dt = 0.02f;
     vrb::VrbTriEst est{};
     vrb::resetTriangleEstimateFromEdges(est, L0, L0, L0, targetL, 100U, 0.0f);
     float trueN[3] = {est.pN[0], est.pN[1], est.pN[2]};
@@ -759,7 +759,7 @@ static bool test_11_valid_edges_bounded_shrink() {
     }
     std::printf("  minEdge=%.3fm maxInwardCmd=%.3fm/s final=(AB=%.3f AC=%.3f BC=%.3f)\n",
                 minEdge, maxInwardCmd, edgeDist(trueN, trueE, 0), edgeDist(trueN, trueE, 1), edgeDist(trueN, trueE, 2));
-    return (minEdge >= 0.85f) && (maxInwardCmd <= 0.16f);
+    return (minEdge >= 1.10f) && (maxInwardCmd <= 0.11f);
 }
 
 static uint32_t g_rng = 12345U;
@@ -1026,6 +1026,401 @@ static bool test_15_slant_range_projection_landing_desync() {
            (std::fabs(hFallback - 1.45f) < 1e-4f) && estClose.stopTooClose;
 }
 
+static bool test_16_hard_080m_floor_and_ch8_slam_shrink() {
+    std::printf("[TEST 16] Hard >0.80m separation floor under CH8 slam-shrink + tether pull + 0.84m recovery\n");
+    const float dt = 0.02f;
+    const float tau[3] = {0.20f, 0.12f, 0.18f};
+    const float z[3] = {1.25f, 1.25f, 1.25f};
+    const bool vOk[3] = {true, true, true}, zOk[3] = {true, true, true};
+
+    // Part A: Start at 1.75 m, slam target_L down to 0.80 m (clamped to kLMin=1.15 m) + 0.25 m/s^2 inward pull
+    vrb::VrbTriEst estA{};
+    vrb::VrbRampState rampA{};
+    rampA.target_L = 1.75f; rampA.target_z = 1.25f;
+    vrb::resetTriangleEstimateFromEdges(estA, 1.75f, 1.75f, 1.75f, 1.75f, 100U, 0.0f);
+    float tN[3] = {estA.pN[0], estA.pN[1], estA.pN[2]}, tE[3] = {estA.pE[0], estA.pE[1], estA.pE[2]};
+    float vN[3] = {0}, vE[3] = {0};
+    uint16_t cnt[3] = {1, 1, 1};
+    float minEdgeA = 9.0f, maxInwardTotA = 0.0f;
+    for (int k = 1; k <= 750; ++k) { // 15 s
+        if (k % 5 == 0) { cnt[0]++; cnt[1]++; cnt[2]++; }
+        float eM[3] = {edgeDist(tN, tE, 0), edgeDist(tN, tE, 1), edgeDist(tN, tE, 2)};
+        bool eOk[3] = {true, true, true};
+        vrb::stepFleetRamp(rampA, 0.0f, 0.0f, 0.0f, 0.80f, 1.25f, false, 0.0f, dt);
+        vrb::updateTriangleEstimate(estA, vN, vE, vOk, eM, cnt, eOk, 100U + k * 20U, dt, rampA.target_L);
+        vrb::computeNodeCommand(0, estA, vN, vE, vOk, z, zOk,
+                                0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                                rampA.target_L, rampA.dL_dt, rampA.target_z,
+                                false, 0.0f, 0.0f, 1.2f, dt);
+        const float cN = (estA.pN[0] + estA.pN[1] + estA.pN[2]) / 3.0f;
+        const float cE = (estA.pE[0] + estA.pE[1] + estA.pE[2]) / 3.0f;
+        for (int i = 0; i < 3; ++i) {
+            const float rN = estA.pN[i] - cN, rE = estA.pE[i] - cE;
+            const float rl = std::fmax(0.1f, std::hypotf(rN, rE));
+            const float vRad = (estA.lastCmdN[i] * rN + estA.lastCmdE[i] * rE) / rl;
+            if (-vRad > maxInwardTotA) maxInwardTotA = -vRad;
+
+            const float wCN = (tN[0] + tN[1] + tN[2]) / 3.0f - tN[i];
+            const float wCE = (tE[0] + tE[1] + tE[2]) / 3.0f - tE[i];
+            const float wl = std::fmax(0.1f, std::hypotf(wCN, wCE));
+            const float vPullN = (wCN / wl) * 0.25f * tau[i];
+            const float vPullE = (wCE / wl) * 0.25f * tau[i];
+            const float a = 1.0f - std::exp(-dt / tau[i]);
+            vN[i] += a * ((estA.lastCmdN[i] + vPullN) - vN[i]);
+            vE[i] += a * ((estA.lastCmdE[i] + vPullE) - vE[i]);
+            tN[i] += vN[i] * dt;
+            tE[i] += vE[i] * dt;
+        }
+        for (int e = 0; e < 3; ++e) minEdgeA = std::fmin(minEdgeA, edgeDist(tN, tE, e));
+    }
+
+    // Part B: Start artificially too close at 0.84 m (< kStopSepM=0.88 m) while commanding shrink
+    vrb::VrbTriEst estB{};
+    vrb::resetTriangleEstimateFromEdges(estB, 0.84f, 0.84f, 0.84f, 1.15f, 100U, 0.0f);
+    float bN[3] = {estB.pN[0], estB.pN[1], estB.pN[2]}, bE[3] = {estB.pE[0], estB.pE[1], estB.pE[2]};
+    float bvN[3] = {0}, bvE[3] = {0};
+    uint16_t cntB[3] = {1, 1, 1};
+    float minEdgeB = 9.0f, endMinEdgeB = 0.0f, worstFirstRad = 9.0f;
+    for (int k = 1; k <= 300; ++k) { // 6 s
+        if (k % 5 == 0) { cntB[0]++; cntB[1]++; cntB[2]++; }
+        float eM[3] = {edgeDist(bN, bE, 0), edgeDist(bN, bE, 1), edgeDist(bN, bE, 2)};
+        bool eOk[3] = {true, true, true};
+        vrb::updateTriangleEstimate(estB, bvN, bvE, vOk, eM, cntB, eOk, 100U + k * 20U, dt, 1.15f);
+        vrb::computeNodeCommand(0, estB, bvN, bvE, vOk, z, zOk,
+                                0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                                1.15f, -0.10f, 1.25f, false, 0.0f, 0.0f, 1.2f, dt);
+        const float cN = (estB.pN[0] + estB.pN[1] + estB.pN[2]) / 3.0f;
+        const float cE = (estB.pE[0] + estB.pE[1] + estB.pE[2]) / 3.0f;
+        for (int i = 0; i < 3; ++i) {
+            if (k == 1) {
+                const float rN = estB.pN[i] - cN, rE = estB.pE[i] - cE;
+                const float vRad = (estB.lastCmdN[i] * rN + estB.lastCmdE[i] * rE) / std::hypotf(rN, rE);
+                worstFirstRad = std::fmin(worstFirstRad, vRad);
+            }
+            const float a = 1.0f - std::exp(-dt / tau[i]);
+            bvN[i] += a * (estB.lastCmdN[i] - bvN[i]);
+            bvE[i] += a * (estB.lastCmdE[i] - bvE[i]);
+            bN[i] += bvN[i] * dt;
+            bE[i] += bvE[i] * dt;
+        }
+        for (int e = 0; e < 3; ++e) minEdgeB = std::fmin(minEdgeB, edgeDist(bN, bE, e));
+    }
+    endMinEdgeB = std::fmin(edgeDist(bN, bE, 0), std::fmin(edgeDist(bN, bE, 1), edgeDist(bN, bE, 2)));
+    std::printf("  PartA: minEdge=%.3fm maxInwardTot=%.3fm/s | PartB(0.84m): minEdge=%.3fm endMin=%.3fm firstRad=%+.4fm/s\n",
+                minEdgeA, maxInwardTotA, minEdgeB, endMinEdgeB, worstFirstRad);
+    return (minEdgeA >= 0.95f) && (maxInwardTotA <= 0.105f) &&
+           (minEdgeB >= 0.82f) && (endMinEdgeB >= 1.00f) && (worstFirstRad >= -1e-4f);
+}
+
+static bool test_17_guided_entry_no_bounce_triangle_lock() {
+    std::printf("[TEST 17] Skewed GUIDED entry (A#18/B#53/C#39 dt=60s: AB=1.55 AC=1.70 BC=1.35) -> calm lock\n");
+    const float dAB0 = 1.55f, dAC0 = 1.70f, dBC0 = 1.35f;
+    const float Lstar = (dAB0 + dAC0 + dBC0) / 3.0f;
+    const float dt = 0.02f;
+    vrb::VrbTriEst est{};
+    vrb::resetTriangleEstimateFromEdges(est, dAB0, dAC0, dBC0, Lstar, 100U, 0.0f);
+    float tN[3] = {est.pN[0], est.pN[1], est.pN[2]}, tE[3] = {est.pE[0], est.pE[1], est.pE[2]};
+    float pOdomN[3] = {tN[0], tN[1], tN[2]}, pOdomE[3] = {tE[0], tE[1], tE[2]};
+    float odomN[3] = {0}, odomE[3] = {0}, odomVN[3] = {0}, odomVE[3] = {0};
+    float vN[3] = {0}, vE[3] = {0};
+    const float z[3] = {1.26f, 1.26f, 1.26f};
+    const bool vOk[3] = {true, true, true}, zOk[3] = {true, true, true}, oOk[3] = {true, true, true};
+    uint16_t cnt[3] = {1, 1, 1};
+    const float tau[3] = {0.20f, 0.12f, 0.18f};
+    float peakSpd = 0.0f, minEdge = 9.0f, maxEndCmd = 0.0f;
+    bool everLocked = false;
+    for (int k = 1; k <= 750; ++k) { // 15 s
+        if (k % 2 == 0) {
+            const float dtO = 2.0f * dt;
+            const float aO = dtO / (0.08f + dtO);
+            for (int i = 0; i < 3; ++i) {
+                odomVN[i] += aO * (((tN[i] - pOdomN[i]) / dtO) - odomVN[i]);
+                odomVE[i] += aO * (((tE[i] - pOdomE[i]) / dtO) - odomVE[i]);
+                pOdomN[i] = tN[i]; pOdomE[i] = tE[i];
+                odomN[i] = tN[i]; odomE[i] = tE[i];
+            }
+        }
+        if (k % 5 == 0) { cnt[0]++; cnt[1]++; cnt[2]++; }
+        float eM[3] = {edgeDist(tN, tE, 0), edgeDist(tN, tE, 1), edgeDist(tN, tE, 2)};
+        bool eOk[3] = {true, true, true};
+        vrb::updateTriangleEstimate(est, odomVN, odomVE, vOk, eM, cnt, eOk, 100U + k * 20U, dt, Lstar, odomN, odomE, oOk);
+        vrb::computeNodeCommand(0, est, odomVN, odomVE, vOk, z, zOk,
+                                0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                                Lstar, 0.0f, 1.26f, false, 0.0f, 0.0f, 1.2f, dt);
+        for (int i = 0; i < 3; ++i) {
+            const float spd = std::hypotf(est.lastCmdN[i], est.lastCmdE[i]);
+            peakSpd = std::fmax(peakSpd, spd);
+            if (k > 500) maxEndCmd = std::fmax(maxEndCmd, spd);
+            const float a = 1.0f - std::exp(-dt / tau[i]);
+            vN[i] += a * (est.lastCmdN[i] - vN[i]);
+            vE[i] += a * (est.lastCmdE[i] - vE[i]);
+            tN[i] += vN[i] * dt;
+            tE[i] += vE[i] * dt;
+        }
+        if (k > 500 && est.shapeLocked) everLocked = true;
+        for (int e = 0; e < 3; ++e) minEdge = std::fmin(minEdge, edgeDist(tN, tE, e));
+    }
+    float maxErr = 0.0f;
+    for (int e = 0; e < 3; ++e) maxErr = std::fmax(maxErr, std::fabs(edgeDist(tN, tE, e) - Lstar));
+    std::printf("  peakSpd=%.3fm/s minEdge=%.3fm finalMaxEdgeErr=%.4fm locked=%d maxEndCmd=%.4fm/s\n",
+                peakSpd, minEdge, maxErr, everLocked ? 1 : 0, maxEndCmd);
+    return (peakSpd <= 0.30f) && (minEdge > 1.25f) && (maxErr < 0.03f) && everLocked && (maxEndCmd < 0.015f);
+}
+
+static bool test_18_slung_load_lqr_leveling_and_unloaded_safety() {
+    std::printf("[TEST 18] Slung-load LQR + auto-adaptive tension observer (A=1.46, C=1.48, B=0.60 m/s^2) + unloaded safety\n");
+    const float Lstar = 1.45f, dt = 0.02f;
+    const float tau[3] = {0.18f, 0.14f, 0.18f};
+    const float z[3] = {2.00f, 2.00f, 2.00f};
+    const bool vOk[3] = {true, true, true}, zOk[3] = {true, true, true}, oOk[3] = {true, true, true};
+
+    // Subtest A: Unloaded 10 s hover -> aRadHat MUST stay ~0, |afx/afy| ~0, L unchanged
+    vrb::VrbTriEst estU{};
+    vrb::resetTriangleEstimateFromEdges(estU, Lstar, Lstar, Lstar, Lstar, 100U, 0.0f);
+    float uN[3] = {estU.pN[0], estU.pN[1], estU.pN[2]}, uE[3] = {estU.pE[0], estU.pE[1], estU.pE[2]};
+    float uvN[3] = {0}, uvE[3] = {0};
+    uint16_t cntU[3] = {1, 1, 1};
+    float maxARadU = 0.0f, maxAccU = 0.0f, maxEdgeErrU = 0.0f;
+    for (int k = 1; k <= 500; ++k) {
+        if (k % 5 == 0) { cntU[0]++; cntU[1]++; cntU[2]++; }
+        float eM[3] = {edgeDist(uN, uE, 0), edgeDist(uN, uE, 1), edgeDist(uN, uE, 2)};
+        bool eOk[3] = {true, true, true};
+        vrb::updateTriangleEstimate(estU, uvN, uvE, vOk, eM, cntU, eOk, 100U + k * 20U, dt, Lstar, uN, uE, oOk);
+        vrb::computeNodeCommand(0, estU, uvN, uvE, vOk, z, zOk,
+                                0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                                Lstar, 0.0f, 2.00f, false, 0.0f, 0.0f, 1.2f, dt);
+        for (int i = 0; i < 3; ++i) {
+            maxARadU = std::fmax(maxARadU, estU.aRadHat[i]);
+            maxAccU = std::fmax(maxAccU, std::hypotf(estU.lastAccN[i], estU.lastAccE[i]));
+            const float a = 1.0f - std::exp(-dt / tau[i]);
+            uvN[i] += a * ((estU.lastCmdN[i] + estU.lastAccN[i] * tau[i]) - uvN[i]);
+            uvE[i] += a * ((estU.lastCmdE[i] + estU.lastAccE[i] * tau[i]) - uvE[i]);
+            uN[i] += uvN[i] * dt;
+            uE[i] += uvE[i] * dt;
+        }
+        for (int e = 0; e < 3; ++e) maxEdgeErrU = std::fmax(maxEdgeErrU, std::fabs(edgeDist(uN, uE, e) - Lstar));
+    }
+
+    // Subtest B: Asymmetric A#18/B#53/C#39 slung load (C=1.48, A=1.46, B=0.60 m/s^2 inward pull)
+    const float pullMag[3] = {1.48f, 1.46f, 0.60f};
+    vrb::VrbTriEst estL{};
+    vrb::resetTriangleEstimateFromEdges(estL, Lstar, Lstar, Lstar, Lstar, 100U, 0.0f);
+    float lN[3] = {estL.pN[0], estL.pN[1], estL.pE[2] * 0.0f + estL.pN[2]};
+    float lE[3] = {estL.pE[0], estL.pE[1], estL.pE[2]};
+    float lvN[3] = {0}, lvE[3] = {0};
+    float prevAccN[3] = {0}, prevAccE[3] = {0};
+    uint16_t cntL[3] = {1, 1, 1};
+    float minEdgeL = 9.0f, maxSlewL = 0.0f;
+    for (int k = 1; k <= 500; ++k) { // 10 s
+        if (k % 5 == 0) { cntL[0]++; cntL[1]++; cntL[2]++; }
+        float eM[3] = {edgeDist(lN, lE, 0), edgeDist(lN, lE, 1), edgeDist(lN, lE, 2)};
+        bool eOk[3] = {true, true, true};
+        vrb::updateTriangleEstimate(estL, lvN, lvE, vOk, eM, cntL, eOk, 100U + k * 20U, dt, Lstar, lN, lE, oOk);
+        vrb::computeNodeCommand(0, estL, lvN, lvE, vOk, z, zOk,
+                                0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                                Lstar, 0.0f, 2.00f, false, 0.0f, 0.0f, 1.2f, dt);
+        const float cN = (lN[0] + lN[1] + lN[2]) / 3.0f;
+        const float cE = (lE[0] + lE[1] + lE[2]) / 3.0f;
+        for (int i = 0; i < 3; ++i) {
+            const float slew = std::hypotf(estL.lastAccN[i] - prevAccN[i], estL.lastAccE[i] - prevAccE[i]) / dt;
+            maxSlewL = std::fmax(maxSlewL, slew);
+            prevAccN[i] = estL.lastAccN[i];
+            prevAccE[i] = estL.lastAccE[i];
+            // Physical 2nd-order velocity-tracking plant with diagonal tether inward pull
+            const float dN = cN - lN[i], dE = cE - lE[i];
+            const float dl = std::fmax(0.1f, std::hypotf(dN, dE));
+            const float aInN = (dN / dl) * pullMag[i];
+            const float aInE = (dE / dl) * pullMag[i];
+            // Inner controller tracks velocity setpoint + accel FF against tether pull
+            const float aTrackN = (estL.lastCmdN[i] - lvN[i]) / 0.25f + estL.lastAccN[i] + aInN;
+            const float aTrackE = (estL.lastCmdE[i] - lvE[i]) / 0.25f + estL.lastAccE[i] + aInE;
+            lvN[i] += aTrackN * dt;
+            lvE[i] += aTrackE * dt;
+            lN[i] += lvN[i] * dt;
+            lE[i] += lvE[i] * dt;
+        }
+        for (int e = 0; e < 3; ++e) minEdgeL = std::fmin(minEdgeL, edgeDist(lN, lE, e));
+    }
+    float endMaxErrL = 0.0f;
+    for (int e = 0; e < 3; ++e) endMaxErrL = std::fmax(endMaxErrL, std::fabs(edgeDist(lN, lE, e) - Lstar));
+    std::printf("  Unloaded: aRad=%.4f |acc|=%.4f maxErr=%.4fm | Loaded: aRad=[C=%.2f,A=%.2f,B=%.2f] minEdge=%.3fm endErr=%.3fm maxSlew=%.2fm/s^3\n",
+                maxARadU, maxAccU, maxEdgeErrU, estL.aRadHat[0], estL.aRadHat[1], estL.aRadHat[2],
+                minEdgeL, endMaxErrL, maxSlewL);
+    return (maxARadU <= 0.02f) && (maxAccU <= 0.05f) && (maxEdgeErrU <= 0.02f) &&
+           (estL.aRadHat[0] > 0.45f) && (estL.aRadHat[0] <= vrb::kTensionFfMaxMs2 + 0.01f) &&
+           (estL.aRadHat[1] > 0.45f) && (estL.aRadHat[1] <= vrb::kTensionFfMaxMs2 + 0.01f) &&
+           (estL.aRadHat[2] < estL.aRadHat[1]) &&
+           (minEdgeL > 1.00f) && (endMaxErrL < 0.15f) && (maxSlewL <= vrb::kAccSlewMax + 0.05f);
+}
+
+static bool test_19_eight_minute_home_anchor_ground_lock() {
+    std::printf("[TEST 19] 8-minute (480s) ground-absolute hover lock with flow drift + 5Hz home_anchor_ visual correction\n");
+    const float Lstar = 1.40f, dt = 0.02f;
+    vrb::VrbTriEst est{};
+    vrb::resetTriangleEstimateFromEdges(est, Lstar, Lstar, Lstar, Lstar, 100U, 0.0f);
+    float tN[3] = {est.pN[0], est.pN[1], est.pN[2]}, tE[3] = {est.pE[0], est.pE[1], est.pE[2]};
+    float vN[3] = {0}, vE[3] = {0};
+    float driftN[3] = {0}, driftE[3] = {0}, homeCorrN[3] = {0}, homeCorrE[3] = {0};
+    float odomN[3] = {0}, odomE[3] = {0};
+    const float z[3] = {1.20f, 1.20f, 1.20f};
+    const bool vOk[3] = {true, true, true}, zOk[3] = {true, true, true}, oOk[3] = {true, true, true}, hOk[3] = {true, true, true};
+    // Real-world persistent drift on all 3 drones (common-mode + differential)
+    const float driftRateN[3] = {+0.022f, +0.028f, +0.018f};
+    const float driftRateE[3] = {-0.015f, -0.020f, -0.010f};
+    uint16_t cnt[3] = {1, 1, 1};
+    const float tau[3] = {0.18f, 0.14f, 0.18f};
+    float maxCentroid = 0.0f, maxEdgeErr = 0.0f, minEdge = 9.0f;
+    g_rng = 424242U;
+    const int steps = 24000; // 480 s (8 full minutes)
+    for (int k = 1; k <= steps; ++k) {
+        const uint32_t now = 100U + static_cast<uint32_t>(k * 20);
+        for (int i = 0; i < 3; ++i) {
+            driftN[i] += driftRateN[i] * dt;
+            driftE[i] += driftRateE[i] * dt;
+            // 5 Hz home_anchor_ visual match against physical floor tile (true pos - reported odom)
+            if (k % 10 == 0) {
+                const float visMeasN = tN[i] - (tN[i] == tN[i] ? 0.0f : 0.0f) + 0.004f * rndn();
+                const float visMeasE = tE[i] + 0.004f * rndn();
+                const float repN = tN[i] + driftN[i] + homeCorrN[i];
+                const float repE = tE[i] + driftE[i] + homeCorrE[i];
+                const float resN = visMeasN - repN;
+                const float resE = visMeasE - repE;
+                const float rn = std::hypotf(resN, resE);
+                if (rn <= 0.50f) {
+                    const float w = (rn <= vrb::kHomeHuberDeltaM) ? 1.0f : (vrb::kHomeHuberDeltaM / rn);
+                    homeCorrN[i] += vrb::kHomeCenterGain * w * resN;
+                    homeCorrE[i] += vrb::kHomeCenterGain * w * resE;
+                }
+            }
+            odomN[i] = tN[i] + driftN[i] + homeCorrN[i];
+            odomE[i] = tE[i] + driftE[i] + homeCorrE[i];
+        }
+        if (k % 5 == 0) { cnt[0]++; cnt[1]++; cnt[2]++; }
+        float eM[3] = {edgeDist(tN, tE, 0) + 0.015f * rndn(),
+                       edgeDist(tN, tE, 1) + 0.015f * rndn(),
+                       edgeDist(tN, tE, 2) + 0.015f * rndn()};
+        bool eOk[3] = {true, true, true};
+        vrb::updateTriangleEstimate(est, vN, vE, vOk, eM, cnt, eOk, now, dt, Lstar, odomN, odomE, oOk, hOk);
+        vrb::computeNodeCommand(0, est, vN, vE, vOk, z, zOk,
+                                0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                                Lstar, 0.0f, 1.20f, false, 0.0f, 0.0f, 1.2f, dt);
+        for (int i = 0; i < 3; ++i) {
+            const float a = 1.0f - std::exp(-dt / tau[i]);
+            vN[i] += a * (est.lastCmdN[i] - vN[i]);
+            vE[i] += a * (est.lastCmdE[i] - vE[i]);
+            tN[i] += vN[i] * dt;
+            tE[i] += vE[i] * dt;
+        }
+        const float cN = (tN[0] + tN[1] + tN[2]) / 3.0f;
+        const float cE = (tE[0] + tE[1] + tE[2]) / 3.0f;
+        maxCentroid = std::fmax(maxCentroid, std::hypotf(cN, cE));
+        for (int e = 0; e < 3; ++e) {
+            const float d = edgeDist(tN, tE, e);
+            minEdge = std::fmin(minEdge, d);
+            maxEdgeErr = std::fmax(maxEdgeErr, std::fabs(d - Lstar));
+        }
+    }
+    std::printf("  480s: maxCentroid=%.4fm maxEdgeErr=%.4fm minEdge=%.3fm homeLocked=%d\n",
+                maxCentroid, maxEdgeErr, minEdge, est.homeLocked ? 1 : 0);
+    return (maxCentroid < 0.06f) && (maxEdgeErr < 0.04f) && (minEdge > 0.88f) && est.homeLocked;
+}
+
+static bool test_20_non_diverging_two_lap_slung_orbit() {
+    std::printf("[TEST 20] Non-diverging 720 deg (2-lap) slung-load rigid-triangle orbit + centripetal/tension FF\n");
+    const float Lstar = 1.45f, dt = 0.02f;
+    vrb::VrbTriEst est{};
+    vrb::resetTriangleEstimateFromEdges(est, Lstar, Lstar, Lstar, Lstar, 100U, 0.0f);
+    float tN[3] = {est.pN[0], est.pN[1], est.pN[2]}, tE[3] = {est.pE[0], est.pE[1], est.pE[2]};
+    float vN[3] = {0}, vE[3] = {0};
+    float yawD[3] = {0};
+    float driftN[3] = {0}, driftE[3] = {0}, homeCorrN[3] = {0}, homeCorrE[3] = {0};
+    float odomN[3] = {0}, odomE[3] = {0};
+    const float z[3] = {2.00f, 2.00f, 2.00f};
+    const bool vOk[3] = {true, true, true}, zOk[3] = {true, true, true}, oOk[3] = {true, true, true};
+    const bool yOk[3] = {true, true, true};
+    uint16_t cnt[3] = {1, 1, 1};
+    vrb::VrbRampState ramp{};
+    ramp.target_L = Lstar; ramp.target_z = 2.00f;
+    float maxEdgeErr = 0.0f, steadyMaxEdgeErr = 0.0f, minEdge = 9.0f, maxCentroid = 0.0f, maxRotErr = 0.0f, maxYawDiff = 0.0f, maxFfMag = 0.0f;
+    g_rng = 77771U;
+    const int steps = 2600; // 52 s (> 2 full 360 deg CW laps at 0.26 rad/s)
+    for (int k = 1; k <= steps; ++k) {
+        const float t = k * dt;
+        const uint32_t now = 100U + static_cast<uint32_t>(k * 20);
+        const float omegaDes = (t < 49.0f) ? vrb::kOmegaMax : 0.0f;
+        for (int i = 0; i < 3; ++i) {
+            driftN[i] += 0.004f * dt;
+            driftE[i] -= 0.003f * dt;
+            // Loop closure: when drone passes near start position (after each 360 deg lap), home_anchor_ locks
+            const float startDist = std::hypotf(tN[i] - (Lstar / vrb::kSqrt3) * vrb::kNomDirN[i],
+                                                tE[i] - (Lstar / vrb::kSqrt3) * vrb::kNomDirE[i]);
+            if (k % 10 == 0 && startDist < 0.55f) {
+                const float resN = tN[i] - (tN[i] + driftN[i] + homeCorrN[i]);
+                const float resE = tE[i] - (tE[i] + driftE[i] + homeCorrE[i]);
+                homeCorrN[i] += vrb::kHomeCenterGain * resN;
+                homeCorrE[i] += vrb::kHomeCenterGain * resE;
+            }
+            odomN[i] = tN[i] + driftN[i] + homeCorrN[i];
+            odomE[i] = tE[i] + driftE[i] + homeCorrE[i];
+        }
+        if (k % 5 == 0) { cnt[0]++; cnt[1]++; cnt[2]++; }
+        float eM[3] = {edgeDist(tN, tE, 0) + 0.015f * rndn(),
+                       edgeDist(tN, tE, 1) + 0.015f * rndn(),
+                       edgeDist(tN, tE, 2) + 0.015f * rndn()};
+        bool eOk[3] = {true, true, true};
+        vrb::stepFleetRamp(ramp, 0.0f, 0.0f, omegaDes, Lstar, 2.00f, false, 0.0f, dt);
+        vrb::updateTriangleEstimate(est, vN, vE, vOk, eM, cnt, eOk, now, dt, Lstar, odomN, odomE, oOk);
+        const vrb::VrbNodeOut outC = vrb::computeNodeCommand(0, est, vN, vE, vOk, z, zOk,
+                                                            ramp.v_fleet_n, ramp.v_fleet_e, ramp.theta_orbit, ramp.omega_orbit,
+                                                            ramp.g_ref_n, ramp.g_ref_e, ramp.target_L, ramp.dL_dt, ramp.target_z,
+                                                            false, 0.0f, 0.0f, 1.2f, dt, yawD, yOk, ramp.alpha_orbit);
+        const vrb::VrbNodeOut outA = vrb::computeNodeCommand(1, est, vN, vE, vOk, z, zOk,
+                                                            ramp.v_fleet_n, ramp.v_fleet_e, ramp.theta_orbit, ramp.omega_orbit,
+                                                            ramp.g_ref_n, ramp.g_ref_e, ramp.target_L, ramp.dL_dt, ramp.target_z,
+                                                            false, 0.0f, 0.0f, 1.2f, dt, yawD, yOk, ramp.alpha_orbit);
+        const vrb::VrbNodeOut outB = vrb::computeNodeCommand(2, est, vN, vE, vOk, z, zOk,
+                                                            ramp.v_fleet_n, ramp.v_fleet_e, ramp.theta_orbit, ramp.omega_orbit,
+                                                            ramp.g_ref_n, ramp.g_ref_e, ramp.target_L, ramp.dL_dt, ramp.target_z,
+                                                            false, 0.0f, 0.0f, 1.2f, dt, yawD, yOk, ramp.alpha_orbit);
+        const float cmdN[3] = {outC.vx_n, outA.vx_n, outB.vx_n};
+        const float cmdE[3] = {outC.vy_e, outA.vy_e, outB.vy_e};
+        const float accN[3] = {outC.afx_n, outA.afx_n, outB.afx_n};
+        const float accE[3] = {outC.afy_e, outA.afy_e, outB.afy_e};
+        const float yr[3] = {outC.yaw_rate_rads, outA.yaw_rate_rads, outB.yaw_rate_rads};
+        const float cN = (tN[0] + tN[1] + tN[2]) / 3.0f;
+        const float cE = (tE[0] + tE[1] + tE[2]) / 3.0f;
+        for (int i = 0; i < 3; ++i) {
+            maxFfMag = std::fmax(maxFfMag, std::hypotf(accN[i], accE[i]));
+            const float dN = cN - tN[i], dE = cE - tE[i];
+            const float dl = std::fmax(0.1f, std::hypotf(dN, dE));
+            const float aInN = (dN / dl) * 1.15f;
+            const float aInE = (dE / dl) * 1.15f;
+            vN[i] += ((cmdN[i] - vN[i]) / 0.25f + accN[i] + aInN) * dt;
+            vE[i] += ((cmdE[i] - vE[i]) / 0.25f + accE[i] + aInE) * dt;
+            tN[i] += vN[i] * dt;
+            tE[i] += vE[i] * dt;
+            yawD[i] = vrb::wrapPi(yawD[i] + yr[i] * dt);
+        }
+        const float ncN = (tN[0] + tN[1] + tN[2]) / 3.0f;
+        const float ncE = (tE[0] + tE[1] + tE[2]) / 3.0f;
+        maxCentroid = std::fmax(maxCentroid, std::hypotf(ncN, ncE));
+        const float realPhi = std::atan2(tE[0] - ncE, tN[0] - ncN);
+        maxRotErr = std::fmax(maxRotErr, std::fabs(vrb::wrapPi(realPhi - ramp.theta_orbit)) * 57.29578f);
+        maxYawDiff = std::fmax(maxYawDiff, std::fabs(vrb::wrapPi(yawD[1] - yawD[0])) * 57.29578f);
+        maxYawDiff = std::fmax(maxYawDiff, std::fabs(vrb::wrapPi(yawD[2] - yawD[0])) * 57.29578f);
+        for (int e = 0; e < 3; ++e) {
+            const float d = edgeDist(tN, tE, e);
+            minEdge = std::fmin(minEdge, d);
+            const float err = std::fabs(d - Lstar);
+            maxEdgeErr = std::fmax(maxEdgeErr, err);
+            if (t > 4.0f) steadyMaxEdgeErr = std::fmax(steadyMaxEdgeErr, err);
+        }
+    }
+    std::printf("  720deg: minEdge=%.3fm maxEdgeErr=%.3fm steadyErr(t>4s)=%.3fm maxCentroid=%.3fm maxRotErr=%.2fdeg maxYawDiff=%.2fdeg maxFF=%.2fm/s^2\n",
+                minEdge, maxEdgeErr, steadyMaxEdgeErr, maxCentroid, maxRotErr, maxYawDiff, maxFfMag);
+    return (minEdge > 0.88f) && (steadyMaxEdgeErr < 0.12f) && (maxEdgeErr < 0.25f) && (maxCentroid < 0.12f) && (maxYawDiff < 5.0f) && (maxFfMag > 0.45f) && (maxFfMag <= vrb::kAccFfMax + 0.02f);
+}
+
 int main() {
     const bool ok1 = test_1_unequal_initial_triangle();
     const bool ok2 = test_2_orbit_with_ch4_jitter_and_flow_lag();
@@ -1043,13 +1438,20 @@ int main() {
     const bool ok13 = test_13_orbit_odom_vs_ekf_vel_bias();
     const bool ok14 = test_14_slung_load_orbit_extreme_bias_and_pkt_loss();
     const bool ok15 = test_15_slant_range_projection_landing_desync();
-    std::printf("\nSUMMARY: T1=%s T2=%s T3=%s T4=%s T5=%s T6=%s T7=%s T8=%s T9=%s T10=%s T11=%s T13=%s T14=%s T15=%s\n",
+    const bool ok16 = test_16_hard_080m_floor_and_ch8_slam_shrink();
+    const bool ok17 = test_17_guided_entry_no_bounce_triangle_lock();
+    const bool ok18 = test_18_slung_load_lqr_leveling_and_unloaded_safety();
+    const bool ok19 = test_19_eight_minute_home_anchor_ground_lock();
+    const bool ok20 = test_20_non_diverging_two_lap_slung_orbit();
+    std::printf("\nSUMMARY: T1=%s T2=%s T3=%s T4=%s T5=%s T6=%s T7=%s T8=%s T9=%s T10=%s T11=%s T13=%s T14=%s T15=%s T16=%s T17=%s T18=%s T19=%s T20=%s\n",
                 ok1 ? "PASS" : "FAIL", ok2 ? "PASS" : "FAIL",
                 ok3 ? "PASS" : "FAIL", ok4 ? "PASS" : "FAIL",
                 ok5 ? "PASS" : "FAIL", ok6 ? "PASS" : "FAIL",
                 ok7 ? "PASS" : "FAIL", ok8 ? "PASS" : "FAIL",
                 ok9 ? "PASS" : "FAIL",
                 ok10 ? "PASS" : "FAIL", ok11 ? "PASS" : "FAIL",
-                ok13 ? "PASS" : "FAIL", ok14 ? "PASS" : "FAIL", ok15 ? "PASS" : "FAIL");
-    return (ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10 && ok11 && ok13 && ok14 && ok15) ? 0 : 1;
+                ok13 ? "PASS" : "FAIL", ok14 ? "PASS" : "FAIL", ok15 ? "PASS" : "FAIL",
+                ok16 ? "PASS" : "FAIL", ok17 ? "PASS" : "FAIL",
+                ok18 ? "PASS" : "FAIL", ok19 ? "PASS" : "FAIL", ok20 ? "PASS" : "FAIL");
+    return (ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10 && ok11 && ok13 && ok14 && ok15 && ok16 && ok17 && ok18 && ok19 && ok20) ? 0 : 1;
 }

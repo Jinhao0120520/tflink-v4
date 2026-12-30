@@ -43,7 +43,7 @@ constexpr float FOCAL_PX_OV3660 = 104.0f;
 static volatile float g_focalPx = FOCAL_PX_OV2640;
 static volatile uint16_t g_camPid = 0U;
 constexpr uint8_t MAV_FRAME_LOCAL_NED = 1U;
-constexpr uint16_t VRB_LOCAL_VEL_ACC_MASK = 0x05C7U; // ignore pos, accel & yaw; enable smooth vx/vy/vz + yaw_rate=0
+constexpr uint16_t VRB_LOCAL_VEL_ACC_MASK = 0x0407U; // ignore pos & yaw; enable vx/vy/vz + smooth afx/afy/afz + yaw_rate
 constexpr float FLOW_YAW_SIGN = -1.0f;
 constexpr uint64_t MAX_AGE_US = 200000;
 constexpr uint32_t MAV_MSG_ID_RANGEFINDER = 173U;
@@ -117,6 +117,11 @@ struct FlowSample {
     uint32_t yaw_good_frames;
     uint32_t kf_good_cnt;
     uint32_t kf_hops;
+    bool home_valid;
+    float home_dx_px;
+    float home_dy_px;
+    uint8_t home_qual;
+    uint8_t home_inliers;
 };
 
 struct CamStats {
@@ -159,13 +164,33 @@ static VisualYawConfig defaultYawConfig() {
 static VisualYawEstimator g_yawEstimator(defaultYawConfig());
 static volatile bool g_visResetReq = false;
 
+// Ground-absolute floor home_anchor_ (independent from hopping VisualYawEstimator anchor_)
+static volatile bool g_homeAnchorSetReq = false;
+static volatile bool g_homeAnchorClearReq = false;
+static volatile bool g_homeMatchEnable = false;
+static volatile float g_homePredDxWork = 0.0f;
+static volatile float g_homePredDyWork = 0.0f;
+static volatile float g_homePredRotRad = 0.0f;
+static bool g_homeLatched = false;
+static float g_homeRefN = 0.0f;
+static float g_homeRefE = 0.0f;
+static float g_homeYawRad = 0.0f;
+static float g_homeZM = 1.0f;
+static float g_homeCorrN = 0.0f;
+static float g_homeCorrE = 0.0f;
+static float g_lastHomeErrN = 0.0f;
+static float g_lastHomeErrE = 0.0f;
+static uint8_t g_lastHomeQual = 0U;
+static uint32_t g_lastHomeMs = 0U;
+static uint32_t g_homeStillSinceMs = 0U;
+
 // NVS calibration & swarm preferences
 static Preferences g_prefs;
 static uint16_t g_antDelay = uwb_p2p::DEFAULT_ANTENNA_DELAY;
 static uint8_t g_uwbSckPin = uwb_p2p::SCK_PIN;
 static const char* g_sckPinSrc = "build_default";
-static float g_warnSepM = 1.00f;
-static float g_stopSepM = 0.70f;
+static float g_warnSepM = 1.15f;
+static float g_stopSepM = 0.88f;
 static bool g_swarmEnable = true;
 
 // H7 UART & flight-controller state
@@ -326,6 +351,7 @@ static bool g_vrbAirAuto = false;
 static uint32_t g_vrbExitLoiterUntilMs = 0U;
 static uint8_t g_vrbAirPendAction = 0U; // 0=none, 1=GUIDED, 2=LOITER, 3=LAND, 4=ESTOP
 static uint16_t g_ch8VrbLatchUs = 965U;
+static float g_vrbLAtLatch = 1.25f;
 static bool g_ch8VrbMoved = false;
 static bool g_vrbSideLatched = false;
 static float g_omegaStickFilt = 0.0f;
@@ -397,8 +423,12 @@ constexpr float OPT_FLOW_ALT_M = 1.00f;     // Optimal optical-flow hover altitu
 constexpr float SEP_ENGAGE_BAND_M = 0.14f;  // engage outside +/-14 cm to keep sides equal
 constexpr float SEP_RELEASE_BAND_M = 0.06f; // release & lock dead-still inside 6 cm hysteresis
 constexpr float SEP_DZ_CLEAR_US = 21.0f;    // bare minimum to clear ArduCopter RC1_DZ/RC2_DZ = 20 us
-constexpr float SEP_KP_US_PER_M = 28.0f;    // ultra-gentle proportional slope beyond release band
-constexpr float SEP_MAX_ROLL_US = 38.0f;    // max ~18 us past 20 us DZ (~4.5% stick -> calm glide, zero shake)
+constexpr float SEP_KP_US_PER_M = 28.0f;    // gentle proportional slope beyond release band
+constexpr float SEP_KP_OUTWARD_US_PER_M = 110.0f; // stronger outward anti-shrink slope in LOITER
+constexpr float SEP_KP_INWARD_US_PER_M = 55.0f;   // gentle inward pull-in slope in LOITER
+constexpr float SEP_MAX_ROLL_US = 38.0f;    // legacy scalar bound
+constexpr float SEP_MAX_OUTWARD_US = 62.0f; // max outward anti-shrink trim in LOITER
+constexpr float SEP_MAX_INWARD_US = 32.0f;  // max inward pull-in trim in LOITER
 constexpr float SEP_SLEW_US_TICK = 0.5f;    // 25 us/s silky ramp at 50 Hz
 constexpr float ALT_DEADBAND_M = 0.04f;     // +/-4 cm tighter hover consensus deadband
 constexpr float ALT_KP_VEL = 1.20f;         // 1/s responsive climb gain
@@ -530,11 +560,11 @@ static void loadNvsConfig() {
         g_prefs.end();
     }
     if (g_prefs.begin("swarm_cfg", true)) {
-        const float w = g_prefs.getFloat("warn_sep", 1.00f);
-        const float s = g_prefs.getFloat("stop_sep", 0.70f);
-        if (std::isfinite(w) && std::isfinite(s) && s >= 0.35f && w > s && w <= 5.0f) {
-            g_warnSepM = w;
-            g_stopSepM = s;
+        const float w = g_prefs.getFloat("warn_sep", 1.15f);
+        const float s = g_prefs.getFloat("stop_sep", vrb::kStopSepM);
+        if (std::isfinite(w) && std::isfinite(s) && w <= 5.0f) {
+            g_stopSepM = fmaxf(vrb::kStopSepM, s);
+            g_warnSepM = fmaxf(g_stopSepM + 0.20f, w);
         }
         g_uwbTrimEnable = g_prefs.getBool("uwb_trim", true);
         g_prefs.end();
@@ -669,6 +699,7 @@ static void cameraTask(void*) {
     xQueueOverwrite(g_statsQueue, &st);
 
     uint64_t prevStamp = 0;
+    uint64_t lastHomeMatchUs = 0;
 
     for (;;) {
         if (g_visResetReq) {
@@ -676,6 +707,10 @@ static void cameraTask(void*) {
             g_yawEstimator.reset(true);
             g_tracker.clearAnchor();
             prevStamp = 0;
+        }
+        if (g_homeAnchorClearReq) {
+            g_homeAnchorClearReq = false;
+            g_tracker.clearHomeAnchor();
         }
 
         uint64_t dequeue = 0;
@@ -779,6 +814,25 @@ static void cameraTask(void*) {
                     const auto yout = g_yawEstimator.update(yin);
                     if (yout.clear_anchor) g_tracker.clearAnchor();
                     else if (yout.set_anchor) g_tracker.setAnchor();
+
+                    if (g_homeAnchorSetReq) {
+                        g_homeAnchorSetReq = false;
+                        g_tracker.setHomeAnchor();
+                        lastHomeMatchUs = nowUs;
+                    }
+                    if (g_homeMatchEnable && g_tracker.hasHomeAnchor() &&
+                        (nowUs - lastHomeMatchUs >= 200000ULL)) {
+                        lastHomeMatchUs = nowUs;
+                        const auto hk = g_tracker.matchHomeAnchorWithPrior(
+                            g_homePredDxWork, g_homePredDyWork, g_homePredRotRad);
+                        if (hk.valid && hk.inliers >= 6 && hk.geo_residual_px < 1.8f && hk.quality >= 75U) {
+                            s.home_valid = true;
+                            s.home_dx_px = hk.dx_px;
+                            s.home_dy_px = hk.dy_px;
+                            s.home_qual = hk.quality;
+                            s.home_inliers = hk.inliers;
+                        }
+                    }
 
                     s.proc_us = static_cast<uint32_t>(
                         static_cast<uint64_t>(esp_timer_get_time()) - procStartUs);
@@ -966,8 +1020,8 @@ static void gatherVrbPeerInputs(uint32_t now, int selfIdx, float zSelfCorr, bool
         yawDelta[i] = 0.0f; yawOk[i] = false;
         if (i == selfIdx) {
             const bool posFresh = (g_lastLocalPosMs != 0U) && (now - g_lastLocalPosMs <= 600U);
-            odomN[i] = g_odomN;
-            odomE[i] = g_odomE;
+            odomN[i] = g_odomN + g_homeCorrN;
+            odomE[i] = g_odomE + g_homeCorrE;
             odomOk[i] = posFresh;
             vx[i] = g_odomVxN;
             vy[i] = g_odomVyE;
@@ -1825,8 +1879,9 @@ static void tickFollowerSwarm(uint32_t now, bool fcAlive) {
                                 g_ch8MovedThisFlight = true;
                             }
                             if (g_ch8MovedThisFlight) {
-                                const float u8 = vrb::clampf((static_cast<float>(g_leaderRx.rc_ch[7]) - 965.0f) / 1100.0f, 0.0f, 1.0f);
-                                rawTargetTriM = vrb::clampf(0.95f + u8 * 0.85f, vrb::kLMin, 1.80f);
+                                const float dL = (static_cast<float>(static_cast<int>(g_leaderRx.rc_ch[7]) -
+                                                                     static_cast<int>(g_ch8AtLatchUs)) / 1100.0f) * 0.85f;
+                                rawTargetTriM = vrb::clampf(g_triBaseLM + dL, vrb::kLMin, vrb::kLMax);
                             }
                         }
                         g_triTargetSmoothM = slewToward(g_triTargetSmoothM, rawTargetTriM, 0.006f); // 0.30 m/s smooth ramp at 50 Hz
@@ -1875,10 +1930,13 @@ static void tickFollowerSwarm(uint32_t now, bool fcAlive) {
                         }
                         if (g_sepTrimActive && errNorm > 1e-4f) {
                             const float effNorm = fmaxf(0.0f, errNorm - SEP_RELEASE_BAND_M);
-                            const float magUs = fminf(SEP_MAX_ROLL_US, SEP_DZ_CLEAR_US + SEP_KP_US_PER_M * effNorm);
-                            targetRollTrim = magUs * (errE / errNorm);
-                            // CH2 < 1505 tilts Pitch nose-down -> +N forward
-                            targetPitchTrim = -magUs * (errN / errNorm);
+                            const float outMag = fminf(SEP_MAX_OUTWARD_US, SEP_DZ_CLEAR_US + SEP_KP_OUTWARD_US_PER_M * effNorm);
+                            const float inMag = fminf(SEP_MAX_INWARD_US, SEP_DZ_CLEAR_US + SEP_KP_INWARD_US_PER_M * effNorm);
+                            const float rawRoll = (errE / errNorm);
+                            targetRollTrim = (rawRoll < 0.0f ? outMag : inMag) * rawRoll;
+                            // CH2 < 1505 tilts Pitch nose-down -> +N forward (outward for front apex C)
+                            const float rawPitch = -(errN / errNorm);
+                            targetPitchTrim = (rawPitch < 0.0f ? outMag : inMag) * rawPitch;
                         }
                     } else if (g_leaderRx.formation_mode == 0U) {
                         // Both B (NODE 6) and C (NODE 7) sit to the left (-E) of A (NODE 5)
@@ -1898,8 +1956,11 @@ static void tickFollowerSwarm(uint32_t now, bool fcAlive) {
                         // In 3-drone mode, if triangle UWB drops briefly, hold 0 trim so LOITER stays locked on tile.
                         g_sepTrimActive = false;
                     }
-                    if (heightDesync) {
-                        // Suppress inward trim during large height desync (e.g., staggered landing)
+                    const bool anyEdgeTooClose = (hAB <= vrb::kStopSepM) ||
+                                                 (std::isfinite(hAC) && hAC <= vrb::kStopSepM) ||
+                                                 (std::isfinite(hBC) && hBC <= vrb::kStopSepM);
+                    if (heightDesync || anyEdgeTooClose) {
+                        // Suppress inward trim during large height desync or whenever any edge <= 0.88 m
                         if (targetRollTrim > 0.0f) targetRollTrim = 0.0f;
                         if (uwb_p2p::NODE == 7U && targetPitchTrim > 0.0f) targetPitchTrim = 0.0f;
                     }
@@ -2363,12 +2424,13 @@ static void printVisYawJson() {
 static void printVrbStatusJson() {
     const uint32_t now = millis();
     const bool cmdFresh = g_hasVrbFleetCmd && (now - g_vrbFleetCmdRxMs <= 500U);
-    char buf[600];
+    char buf[720];
     snprintf(buf, sizeof(buf),
              "{\"type\":\"vrb_status\",\"vrb_en\":%s,\"uwb_trim\":%s,\"node\":%u,\"vtx\":%d,\"cam_pid\":\"0x%04X\",\"focal\":%.2f,"
              "\"L_t\":%.2f,\"omega\":%.2f,\"z_t\":%.2f,\"lidar_z0\":%.3f,\"load_kg\":%.2f,\"tether_m\":%.2f,"
              "\"theta_d\":%.1f,\"tri_ok\":%s,\"pN\":[%.2f,%.2f,%.2f],\"pE\":[%.2f,%.2f,%.2f],"
-             "\"out_v\":[%.2f,%.2f,%.2f],\"out_a\":[%.2f,%.2f,%.2f],\"vrb_tx\":%lu,\"cmd_fresh\":%s,\"arm_mask\":\"0x%03lX\",\"prearm\":%s}",
+             "\"out_v\":[%.2f,%.2f,%.2f],\"out_a\":[%.2f,%.2f,%.2f],\"a_rad\":[%.2f,%.2f,%.2f],"
+             "\"home_ok\":%s,\"home_q\":%u,\"home_corr\":[%.3f,%.3f],\"vrb_tx\":%lu,\"cmd_fresh\":%s,\"arm_mask\":\"0x%03lX\",\"prearm\":%s}",
              g_vrbEnable ? "true" : "false",
              g_uwbTrimEnable ? "true" : "false",
              static_cast<unsigned>(uwb_p2p::NODE),
@@ -2385,6 +2447,10 @@ static void printVrbStatusJson() {
              g_vrbTriEst.pE[0], g_vrbTriEst.pE[1], g_vrbTriEst.pE[2],
              g_vrbLastOut.vx_n, g_vrbLastOut.vy_e, g_vrbLastOut.vz_d,
              g_vrbLastOut.afx_n, g_vrbLastOut.afy_e, g_vrbLastOut.afz_d,
+             g_vrbTriEst.aRadHat[0], g_vrbTriEst.aRadHat[1], g_vrbTriEst.aRadHat[2],
+             (g_homeLatched && g_lastHomeMs != 0U && (now - g_lastHomeMs <= 1500U)) ? "true" : "false",
+             static_cast<unsigned>(g_lastHomeQual),
+             g_homeCorrN, g_homeCorrE,
              static_cast<unsigned long>(g_vrbTxCnt),
              cmdFresh ? "true" : "false",
              static_cast<unsigned long>(g_lastVrbArmMask & 0xFFF),
@@ -2456,7 +2522,8 @@ static void dispatchVrbPending(bool fcAlive) {
         if (!cmdEstop && !cmdLand && (now - g_lastVrbRcKeepaliveMs >= 50U)) {
             g_lastVrbRcKeepaliveMs = now;
             const uint16_t kaCh[8] = {
-                1510U, 1505U, 1515U, 1515U, 2065U, 2065U,
+                1510U, 1505U, 1515U, 1515U, 2065U,
+                validRc(g_vrbFleetCmd.rc_ch[5]) ? g_vrbFleetCmd.rc_ch[5] : static_cast<uint16_t>(1500U),
                 validRc(g_vrbFleetCmd.rc_ch[6]) ? g_vrbFleetCmd.rc_ch[6] : static_cast<uint16_t>(965U),
                 validRc(g_vrbFleetCmd.rc_ch[7]) ? g_vrbFleetCmd.rc_ch[7] : static_cast<uint16_t>(1328U)
             };
@@ -2526,7 +2593,7 @@ static void dispatchVrbPending(bool fcAlive) {
         g_vrbFleetCmd.g_ref_n_m, g_vrbFleetCmd.g_ref_e_m,
         g_vrbFleetCmd.target_L_m, g_vrbFleetCmd.dL_dt_ms, g_vrbFleetCmd.target_z_m,
         slungOn, g_vrbFleetCmd.payload_mass_kg, g_vrbFleetCmd.tether_len_m, g_vrbFleetCmd.drone_mass_kg,
-        dtS, yawDelta, yawOk);
+        dtS, yawDelta, yawOk, g_vrbFleetCmd.alpha_orbit_rads2);
 
     if (!fcAlive || !g_fcArmed || !inGuided || localEstop || cmdEstop || cmdLand || !cmdFresh) {
         if (!g_fcArmed || !inGuided) {
@@ -2555,15 +2622,16 @@ static void dispatchVrbPending(bool fcAlive) {
             validRc(g_vrbFleetCmd.rc_ch[3])) {
             vrbYawRate = mapRcVelocity(g_vrbFleetCmd.rc_ch[3], 1515U, 50U, -0.45f, 0.45f);
         }
-        float cmdVxN = 0.0f, cmdVyE = 0.0f;
+        float cmdVxN = 0.0f, cmdVyE = 0.0f, cmdAfxN = 0.0f, cmdAfyE = 0.0f;
         takeoffFrameToLocalNed(g_vrbLastOut.vx_n, g_vrbLastOut.vy_e, cmdVxN, cmdVyE);
+        takeoffFrameToLocalNed(g_vrbLastOut.afx_n, g_vrbLastOut.afy_e, cmdAfxN, cmdAfyE);
         mavlink_msg_set_position_target_local_ned_pack(
             g_fcSysId, MAV_COMP_COMPANION, &spMsg,
             now, g_fcSysId, MAV_COMP_AUTOPILOT,
             MAV_FRAME_LOCAL_NED, VRB_LOCAL_VEL_ACC_MASK,
             0.0f, 0.0f, 0.0f,
             cmdVxN, cmdVyE, g_vrbLastOut.vz_d,
-            0.0f, 0.0f, 0.0f,
+            cmdAfxN, cmdAfyE, 0.0f,
             0.0f, vrbYawRate);
         if (sendMav(spMsg)) {
             ++g_vrbTxCnt;
@@ -2601,12 +2669,13 @@ static void tickAirborneVrbSwitch(uint32_t now, bool fcAlive) {
         const bool estop = rcFresh && validRc(g_rcCh7Us) && (g_rcCh7Us >= 1700U);
         const bool landSw = rcFresh && validRc(g_rcCh5Us) && (g_rcCh5Us <= 1230U);
         const bool ch5Loiter = rcFresh && validRc(g_rcCh5Us) && (g_rcCh5Us > 1700U);
-        const bool ch6Orbit = rcFresh && validRc(g_rcCh6Us) && (g_rcCh6Us > 1700U);
+        // CH6 Pos 1 (<1300) = LOITER fallback; Pos 2 (1300..1700) = GUIDED Rigid-Triangle Hold; Pos 3 (>1700) = GUIDED Orbit
+        const bool ch6Vrb = rcFresh && validRc(g_rcCh6Us) && (g_rcCh6Us >= 1300U);
         const bool lidarFresh = (g_lastRangeMs != 0) && (now - g_lastRangeMs <= 600U);
         const float zA = getAbsLidarZ(lidarFresh);
 
         if (!g_vrbEnable && g_uwbTrimEnable && fcAlive && g_fcArmed && rcFresh &&
-            !estop && !landSw && ch5Loiter && ch6Orbit && lidarFresh && zA >= 0.45f) {
+            !estop && !landSw && ch5Loiter && ch6Vrb && lidarFresh && zA >= 0.45f) {
             float odomN[3] = {0}, odomE[3] = {0}; bool odomOk[3] = {false, false, false};
             float vx[3] = {0}, vy[3] = {0}, zCorr[3] = {0}, yawDelta[3] = {0};
             bool velOk[3] = {false, false, false}, zOk[3] = {false, false, false}, yawOk[3] = {false, false, false};
@@ -2620,8 +2689,9 @@ static void tickAirborneVrbSwitch(uint32_t now, bool fcAlive) {
                 g_vrbTargetLM = vrb::clampf((eM[0] + eM[1] + eM[2]) / 3.0f, vrb::kLMin, vrb::kLMax);
             } else if (validRc(g_rcCh8Us)) {
                 const float u = vrb::clampf((static_cast<float>(g_rcCh8Us) - 965.0f) / 1100.0f, 0.0f, 1.0f);
-                g_vrbTargetLM = vrb::clampf(0.95f + u * 0.85f, vrb::kLMin, 1.80f);
+                g_vrbTargetLM = vrb::clampf(vrb::kLMin + u * (vrb::kLMax - vrb::kLMin), vrb::kLMin, vrb::kLMax);
             }
+            g_vrbLAtLatch = g_vrbTargetLM;
             g_ch8VrbLatchUs = validRc(g_rcCh8Us) ? g_rcCh8Us : 965U;
             g_ch8VrbMoved = false;
             g_lastCh8VrUs = g_ch8VrbLatchUs;
@@ -2649,7 +2719,7 @@ static void tickAirborneVrbSwitch(uint32_t now, bool fcAlive) {
                             static_cast<float>(COPTER_MODE_GUIDED));
         } else if (g_vrbAirAuto && g_vrbEnable) {
             const bool shouldExit = !g_uwbTrimEnable || !g_fcArmed || !rcFresh || estop || landSw ||
-                                    !ch5Loiter || !ch6Orbit || (lidarFresh && zA < 0.22f);
+                                    !ch5Loiter || !ch6Vrb || (lidarFresh && zA < 0.22f);
             if (shouldExit) {
                 dual_swarm::VrbFleetCmdPkt cp{};
                 dual_swarm::initHeader(cp.hdr, dual_swarm::MsgType::VrbFleetCmd, uwb_p2p::NODE);
@@ -2717,6 +2787,18 @@ static void tickVrbSwarm(uint32_t now, bool fcAlive) {
         g_odomVxN = 0.0f;
         g_odomVyE = 0.0f;
         g_hasPrevLocalPos = false;
+        if (g_homeLatched || g_homeCorrN != 0.0f || g_homeCorrE != 0.0f) {
+            g_homeLatched = false;
+            g_homeCorrN = 0.0f;
+            g_homeCorrE = 0.0f;
+            g_lastHomeErrN = 0.0f;
+            g_lastHomeErrE = 0.0f;
+            g_lastHomeQual = 0U;
+            g_lastHomeMs = 0U;
+            g_homeStillSinceMs = 0U;
+            g_homeMatchEnable = false;
+            g_homeAnchorClearReq = true;
+        }
     } else if (!g_yawArmLatched && fcYawFresh) {
         g_yawArmLatched = true;
         g_yawAtArmRad = g_fcYawRad;
@@ -2753,8 +2835,12 @@ static void tickVrbSwarm(uint32_t now, bool fcAlive) {
         pp.vz_ms = -g_velDm;
         pp.vx_n_ms = g_odomVxN;
         pp.vy_e_ms = g_odomVyE;
-        pp.odom_n_m = g_odomN;
-        pp.odom_e_m = g_odomE;
+        pp.odom_n_m = g_odomN + g_homeCorrN;
+        pp.odom_e_m = g_odomE + g_homeCorrE;
+        const bool homeFresh = g_homeLatched && (g_lastHomeMs != 0U) && (now - g_lastHomeMs <= 1500U);
+        pp.home_err_n_m = homeFresh ? g_lastHomeErrN : 0.0f;
+        pp.home_err_e_m = homeFresh ? g_lastHomeErrE : 0.0f;
+        pp.home_qual = homeFresh ? g_lastHomeQual : 0U;
         bool yawOkSelf = false;
         pp.yaw_delta_rad = getLocalYawDeltaRad(now, yawOkSelf);
         pp.d_ab_m = NAN;
@@ -2834,14 +2920,16 @@ static void tickVrbSwarm(uint32_t now, bool fcAlive) {
                     if (g_ch8VrbMoved &&
                         std::abs(static_cast<int>(g_rcCh8Us) - static_cast<int>(g_lastCh8VrUs)) >= 12) {
                         g_lastCh8VrUs = g_rcCh8Us;
-                        const float u = vrb::clampf((static_cast<float>(g_rcCh8Us) - 965.0f) / 1100.0f, 0.0f, 1.0f);
-                        g_vrbTargetLM = vrb::clampf(0.95f + u * 0.85f, vrb::kLMin, 1.80f);
+                        // Relative delta scaling from entry latch: turning UP ALWAYS expands, DOWN shrinks
+                        const float dL = (static_cast<float>(static_cast<int>(g_rcCh8Us) -
+                                                             static_cast<int>(g_ch8VrbLatchUs)) / 1100.0f) * 0.85f;
+                        g_vrbTargetLM = vrb::clampf(g_vrbLAtLatch + dL, vrb::kLMin, vrb::kLMax);
                     }
                 } else if (g_lastCh8VrUs == 0U ||
                            std::abs(static_cast<int>(g_rcCh8Us) - static_cast<int>(g_lastCh8VrUs)) >= 12) {
                     g_lastCh8VrUs = g_rcCh8Us;
                     const float u = vrb::clampf((static_cast<float>(g_rcCh8Us) - 965.0f) / 1100.0f, 0.0f, 1.0f);
-                    g_vrbTargetLM = vrb::clampf(0.95f + u * 0.85f, vrb::kLMin, 1.80f);
+                    g_vrbTargetLM = vrb::clampf(vrb::kLMin + u * (vrb::kLMax - vrb::kLMin), vrb::kLMin, vrb::kLMax);
                 }
             }
             if (validRc(g_rcCh6Us)) {
@@ -2924,6 +3012,7 @@ static void tickVrbSwarm(uint32_t now, bool fcAlive) {
         if (g_vrbAirAuto && !g_vrbSideLatched && !g_ch8VrbMoved) {
             if (edgeOk[0] && edgeOk[1] && edgeOk[2] && vrb::triangleInequalityOk(edgeM[0], edgeM[1], edgeM[2], 0.05f)) {
                 g_vrbTargetLM = vrb::clampf((edgeM[0] + edgeM[1] + edgeM[2]) / 3.0f, vrb::kLMin, vrb::kLMax);
+                g_vrbLAtLatch = g_vrbTargetLM;
                 g_vrbRamp.target_L = g_vrbTargetLM;
                 g_vrbRamp.dL_dt = 0.0f;
                 g_vrbSideLatched = true;
@@ -2937,8 +3026,16 @@ static void tickVrbSwarm(uint32_t now, bool fcAlive) {
                                  ? fminf(0.10f, static_cast<float>(now - g_vrbLastUpdateMs) * 0.001f)
                                  : dtS;
         g_vrbLastUpdateMs = now;
+        bool homeOk[3] = {false, false, false};
+        for (int i = 0; i < 3; ++i) {
+            if (i == selfIdx) {
+                homeOk[i] = g_homeLatched && (g_lastHomeMs != 0U) && (now - g_lastHomeMs <= 1500U) && (g_lastHomeQual >= 75U);
+            } else if (g_vrbPeerRxMs[i] != 0U && (now - g_vrbPeerRxMs[i] <= 600U)) {
+                homeOk[i] = g_vrbPeers[i].home_qual >= 75U;
+            }
+        }
         vrb::updateTriangleEstimate(g_vrbTriEst, vx, vy, velOk, edgeM, edgeCnt, edgeOk,
-                                    now, dtEstS, g_vrbRamp.target_L, odomN, odomE, odomOk);
+                                    now, dtEstS, g_vrbRamp.target_L, odomN, odomE, odomOk, homeOk);
 
         const bool triSafe = g_vrbTriEst.uwb_tri_valid && !g_vrbTriEst.stopTooClose;
         if (!triSafe) {
@@ -2990,6 +3087,7 @@ static void tickVrbSwarm(uint32_t now, bool fcAlive) {
         if (g_vrbTriEst.uwb_tri_valid) ef |= dual_swarm::kVrbEstTriValid;
         if (g_vrbTriEst.stopTooClose) ef |= dual_swarm::kVrbEstStopClose;
         if (g_vrbTriEst.shapeLocked) ef |= dual_swarm::kVrbEstShapeLocked;
+        if (g_vrbTriEst.homeLocked) ef |= dual_swarm::kVrbEstHomeLocked;
         cp.est_flags = ef;
 
         g_vrbFleetCmd = cp;
@@ -3129,7 +3227,7 @@ static void handleUsbCommands() {
                 usbPrintln(sbuf);
             } else if (sscanf(cmd, "SET_SEP %f %f %c", &f1, &f2, &extra) == 2 &&
                        std::isfinite(f1) && std::isfinite(f2) &&
-                       f2 >= 0.35f && f1 > f2 && f1 <= 5.0f) {
+                       f2 >= vrb::kStopSepM && f1 > f2 && f1 <= 5.0f) {
                 if (g_fcArmed) {
                     usbPrintln("{\"type\":\"swarm_sep\",\"ok\":false,\"reason\":\"armed\"}");
                 } else {
@@ -3470,6 +3568,104 @@ void loop() {
         g_kfGoodCnt = s.kf_good_cnt;
         g_kfHops = s.kf_hops;
         g_yawResetCnt = s.yaw_reset_cnt;
+
+        // Ground-absolute home_anchor_ update (Core 1 only; communicates to Core 0 via volatile flags)
+        if (g_fcArmed) {
+            const bool hLidarFresh = (g_lastRangeMs != 0U) && (now - g_lastRangeMs <= 600U) && (g_rangeM >= 0.15f);
+            const float hM = hLidarFresh ? fmaxf(0.15f, fminf(4.0f, g_rangeM)) : NOMINAL_HOVER_H_M;
+            const float zCorrNow = hLidarFresh ? fmaxf(0.0f, g_rangeM - g_lidarZeroM) : 0.0f;
+            const float yawNow = g_visYawValid ? g_visYawRad : (g_yawDeg * DEG_TO_RAD);
+            const float yawOffRad = g_camYawOffsetDeg * DEG_TO_RAD;
+            const float cOff = cosf(yawOffRad);
+            const float sOff = sinf(yawOffRad);
+
+            const bool rcStickCentered = !(validRc(g_rcCh1Us) && std::abs(static_cast<int>(g_rcCh1Us) - 1510) > 45) &&
+                                         !(validRc(g_rcCh2Us) && std::abs(static_cast<int>(g_rcCh2Us) - 1505) > 45) &&
+                                         !(validRc(g_rcCh4Us) && std::abs(static_cast<int>(g_rcCh4Us) - 1515) > 45);
+            const float activeOmega = g_vrbEnable
+                                          ? (uwb_p2p::IS_LEADER ? g_vrbRamp.omega_orbit : g_vrbFleetCmd.omega_orbit_rads)
+                                          : 0.0f;
+            const bool isStill = (zCorrNow >= 0.45f) &&
+                                 (hypotf(g_odomVxN, g_odomVyE) < 0.08f) &&
+                                 (std::fabs(activeOmega) < 0.01f) &&
+                                 (!uwb_p2p::IS_LEADER || rcStickCentered);
+            if (isStill) {
+                if (g_homeStillSinceMs == 0U) g_homeStillSinceMs = now;
+            } else {
+                g_homeStillSinceMs = 0U;
+            }
+            const bool needRecapture = g_homeLatched && isStill &&
+                                       (now - g_homeStillSinceMs >= 600U) &&
+                                       (hypotf((g_odomN + g_homeCorrN) - g_homeRefN,
+                                               (g_odomE + g_homeCorrE) - g_homeRefE) > 0.65f);
+            if ((!g_homeLatched && isStill && (now - g_homeStillSinceMs >= 600U)) || needRecapture) {
+                g_homeRefN = g_odomN + g_homeCorrN;
+                g_homeRefE = g_odomE + g_homeCorrE;
+                g_homeYawRad = yawNow;
+                g_homeZM = zCorrNow;
+                g_homeLatched = true;
+                g_homeAnchorSetReq = true;
+            }
+
+            if (g_homeLatched && zCorrNow >= 0.40f) {
+                const float dTfN = (g_odomN + g_homeCorrN) - g_homeRefN;
+                const float dTfE = (g_odomE + g_homeCorrE) - g_homeRefE;
+                const float dYaw = vrb::wrapPi(yawNow - g_homeYawRad);
+                const bool withinWindow = (hypotf(dTfN, dTfE) < 0.55f) &&
+                                          (std::fabs(zCorrNow - g_homeZM) < 0.35f) &&
+                                          (std::fabs(dYaw) < 0.30f);
+                g_homeMatchEnable = withinWindow;
+                if (withinWindow) {
+                    float dNedN = 0.0f, dNedE = 0.0f;
+                    takeoffFrameToLocalNed(dTfN, dTfE, dNedN, dNedE);
+                    const float cyH = cosf(g_homeYawRad);
+                    const float syH = sinf(g_homeYawRad);
+                    const float dBodyFwd = dNedN * cyH + dNedE * syH;
+                    const float dBodyRight = -dNedN * syH + dNedE * cyH;
+                    const float bodyY = dBodyFwd / hM;
+                    const float bodyX = -dBodyRight / hM;
+                    const float radX = cOff * bodyX + sOff * bodyY;
+                    const float radY = -sOff * bodyX + cOff * bodyY;
+                    constexpr float kWorkScale = 128.0f / 160.0f;
+                    g_homePredDxWork = tanf(radX) * g_focalPx * kWorkScale;
+                    g_homePredDyWork = tanf(radY) * g_focalPx * kWorkScale;
+                    g_homePredRotRad = FLOW_YAW_SIGN * dYaw;
+                }
+                if (s.home_valid && s.home_inliers >= 6U && s.home_qual >= 75U) {
+                    const float radX = atanf(s.home_dx_px / g_focalPx);
+                    const float radY = atanf(s.home_dy_px / g_focalPx);
+                    const float bodyX = cOff * radX - sOff * radY;
+                    const float bodyY = sOff * radX + cOff * radY;
+                    const float dBodyFwd = bodyY * hM;
+                    const float dBodyRight = -bodyX * hM;
+                    const float cyH = cosf(g_homeYawRad);
+                    const float syH = sinf(g_homeYawRad);
+                    const float dNedN = dBodyFwd * cyH - dBodyRight * syH;
+                    const float dNedE = dBodyFwd * syH + dBodyRight * cyH;
+                    float visDn = 0.0f, visDe = 0.0f;
+                    localNedToTakeoffFrame(dNedN, dNedE, visDn, visDe);
+                    const float resN = (g_homeRefN + visDn) - (g_odomN + g_homeCorrN);
+                    const float resE = (g_homeRefE + visDe) - (g_odomE + g_homeCorrE);
+                    const float resNorm = hypotf(resN, resE);
+                    if (std::isfinite(resNorm) && resNorm <= 0.50f) {
+                        const float wHuber = (resNorm <= vrb::kHomeHuberDeltaM)
+                                                 ? 1.0f
+                                                 : (vrb::kHomeHuberDeltaM / resNorm);
+                        const float step = vrb::kHomeCenterGain * wHuber;
+                        g_homeCorrN += step * resN;
+                        g_homeCorrE += step * resE;
+                        g_lastHomeErrN = resN;
+                        g_lastHomeErrE = resE;
+                        g_lastHomeQual = s.home_qual;
+                        g_lastHomeMs = now;
+                    }
+                }
+            } else {
+                g_homeMatchEnable = false;
+            }
+        } else {
+            g_homeMatchEnable = false;
+        }
 
         const bool fresh = (static_cast<uint64_t>(esp_timer_get_time()) - s.stamp_us) <= MAX_AGE_US;
         const bool rcFresh = (g_lastRcMs != 0) && (now - g_lastRcMs <= 600U);

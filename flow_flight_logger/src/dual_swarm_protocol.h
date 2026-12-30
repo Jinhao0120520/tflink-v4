@@ -41,6 +41,7 @@ enum VrbEstFlags : uint8_t {
     kVrbEstTriValid = 1U << 1,
     kVrbEstStopClose = 1U << 2,
     kVrbEstShapeLocked = 1U << 3,
+    kVrbEstHomeLocked = 1U << 4,
 };
 
 enum VrbPeerFlags : uint8_t {
@@ -211,8 +212,11 @@ struct VrbPeerStatePkt {
     uint16_t ab_cnt;           // Monotonic filtered sample counter for A<->B edge
     uint16_t ac_cnt;           // Monotonic filtered sample counter for A<->C edge
     uint16_t bc_cnt;           // Monotonic filtered sample counter for B<->C edge
-    float odom_n_m;            // Continuous takeoff-frame EKF position North (bias-free)
-    float odom_e_m;            // Continuous takeoff-frame EKF position East (bias-free)
+    float odom_n_m;            // Continuous takeoff-frame visual+EKF position North (bias-free)
+    float odom_e_m;            // Continuous takeoff-frame visual+EKF position East (bias-free)
+    float home_err_n_m;        // Ground-absolute floor-anchor residual North (m)
+    float home_err_e_m;        // Ground-absolute floor-anchor residual East (m)
+    uint8_t home_qual;         // Floor-anchor match quality 0..255 (0=invalid/stale, fuse >=75)
 };
 static_assert(sizeof(VrbPeerStatePkt) <= 250, "VrbPeerStatePkt exceeds ESP-NOW MTU");
 

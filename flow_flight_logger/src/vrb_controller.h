@@ -20,11 +20,12 @@ namespace vrb {
 
 constexpr float kSqrt3 = 1.7320508f;
 constexpr float kGravity = 9.80665f;
-constexpr float kLMin = 0.95f;             // Min side length (avoid downwash interaction)
+constexpr float kLMin = 1.15f;             // Min side length (hard safety margin above 0.80 m)
 constexpr float kLMax = 2.00f;             // Max indoor side length
-constexpr float kStopSepM = 0.70f;         // Hard proximity stop separation (m)
+constexpr float kStopSepM = 0.88f;         // Hard proximity stop separation (m, strictly > 0.80 m real)
+constexpr float kTaperSepM = 1.03f;        // Progressive inward speed taper zone (1.03 m -> 0.88 m)
 constexpr float kAFleetMax = 0.90f;        // m/s^2 indoor translation ramp cap
-constexpr float kDLRateMax = 0.25f;        // m/s synchronized scaling rate cap
+constexpr float kDLRateMax = 0.10f;        // m/s slow synchronized scaling rate cap
 constexpr float kOmegaMax = 0.26f;         // rad/s (~15 deg/s) smooth fixed-heading orbit cap
 constexpr float kAlphaOrbitMax = 0.25f;    // rad/s^2 (~14 deg/s^2) orbit angular accel cap
 constexpr float kYawFollowKp = 1.60f;      // rad/s per rad rigid-body heading lock (C->theta, A/B->C)
@@ -32,15 +33,15 @@ constexpr float kYawRateMax = 0.45f;       // rad/s (~26 deg/s) coordinated yaw 
 constexpr float kSinThetaMax = 0.6428f;    // sin(40 deg) hard ceiling (sweet spot 25..35 deg)
 constexpr float kCeilingZM = 2.35f;        // Indoor ceiling guard (m, accommodates slung-load hover)
 
-// Decoupled ground-centroid & Huber flow-aided UWB controller (v5.3)
-// Optical flow predicts 50 Hz vertex motion; UWB updates apply a Huber robust kernel
-// (zero covariance collapse, zero stale lockout). Anti-collision caps inward speed.
-constexpr float kCenterKp = 0.85f;         // (m/s) per m ground-centroid lock (auxiliary flow hold)
-constexpr float kCenterKd = 0.22f;         // damping on fleet mean velocity error
-constexpr float kShapeKp = 0.65f;          // (m/s) per m vertex phase/shape lock
-constexpr float kShapeKd = 0.25f;          // flow damping on relative velocity error
-constexpr float kUwbDirectKp = 0.55f;      // (m/s) per m gentle UWB edge pull-in (d > L*)
-constexpr float kUwbShrinkKp = 1.45f;      // (m/s) per m strong UWB anti-shrink push-out (d < L*)
+// Decoupled ground-centroid & Huber flow-aided UWB controller (v5.4.1)
+// Critically damped triangle lock + 2.5 s soft-entry ramp + unbreakable > 0.80 m barrier.
+constexpr float kCenterKp = 0.75f;         // (m/s) per m ground-centroid lock (auxiliary hold)
+constexpr float kCenterKd = 0.30f;         // damping on fleet mean velocity error
+constexpr float kShapeKp = 0.55f;          // (m/s) per m vertex phase/shape lock
+constexpr float kShapeKd = 0.28f;          // critically damped relative velocity damping (lag-safe)
+constexpr float kUwbDirectKp = 0.45f;      // (m/s) per m gentle UWB edge pull-in (d > L*)
+constexpr float kUwbShrinkKp = 1.15f;      // (m/s) per m strong UWB anti-shrink push-out (d < L*)
+constexpr float kEntryRampSec = 2.50f;     // soft gain ramp on VRB/GUIDED entry (no bounce)
 constexpr float kFbSmoothTauS = 0.12f;     // LPF tau on observer feedback only (orbit2)
 constexpr float kEdgeFuseGain = 0.50f;     // Huber-weighted equal-and-opposite gain per fresh edge
 constexpr float kEdgeHuberDeltaM = 0.18f;  // Huber robust kernel scale on flow-vs-UWB residual (m)
@@ -48,17 +49,29 @@ constexpr float kEdgeGlitchGateM = 0.65f;  // extreme single-packet glitch guard
 constexpr float kEdgeJumpConsistentM = 0.25f; // inter-sample consistency for glitch confirm (m)
 constexpr uint8_t kEdgeJumpConfirm = 2U;   // consecutive consistent samples required to accept extreme jump
 constexpr uint32_t kEdgeMaxAgeMs = 750U;   // tightened max age before triangle marked invalid
-constexpr float kMaxInwardSpeedMs = 0.15f; // independent inward radial contraction speed cap (m/s)
-constexpr float kTriEngageErrM = 0.065f;   // unlock shape lock above 6.5 cm vertex error
-constexpr float kTriReleaseErrM = 0.030f;  // lock dead-still inside 3.0 cm vertex error
-constexpr float kEdgeEngageErrM = 0.040f;  // unlock if any accepted UWB edge deviates > 4.0 cm from L*
-constexpr float kEdgeReleaseErrM = 0.025f; // allow lock only when all 3 edges within 2.5 cm of L*
+constexpr float kMaxInwardSpeedMs = 0.10f; // total-command inward radial contraction hard cap (m/s)
+constexpr float kTriEngageErrM = 0.070f;   // unlock shape lock above 7.0 cm vertex error
+constexpr float kTriReleaseErrM = 0.035f;  // lock dead-still inside 3.5 cm vertex error
+constexpr float kEdgeEngageErrM = 0.050f;  // unlock if any accepted UWB edge deviates > 5.0 cm from L*
+constexpr float kEdgeReleaseErrM = 0.030f; // allow lock only when all 3 edges within 3.0 cm of L*
 constexpr float kHeightKp = 0.85f;         // (m/s) per m to target z*
 constexpr float kHeightConsK = 0.35f;      // (m/s) per m neighbor height consensus
 constexpr float kHeightVMax = 0.40f;       // m/s vertical correction cap
-constexpr float kVelXyMax = 0.45f;         // m/s common proportional XY speed cap
-constexpr float kVelSlewMax = 0.70f;       // m/s^2 common proportional XY slew cap
-constexpr float kAccXyMax = 3.50f;         // m/s^2 legacy accel clamp (kept zero in vel-only mode)
+constexpr float kVelXyMax = 0.40f;         // m/s common proportional XY speed cap
+constexpr float kVelSlewMax = 0.55f;       // m/s^2 common proportional XY slew cap
+constexpr float kAccXyMax = 3.50f;         // m/s^2 legacy accel clamp
+
+// Log-calibrated LQR + auto-adaptive radial tension observer + home-anchor lock (v5.5)
+// Calibrated from A#18 / B#53 / C#39: A=1.46 m/s^2, C=1.48 m/s^2, B=0.54..0.80 m/s^2, rock=2.2..2.75 deg
+constexpr float kTensionFfMaxMs2 = 0.85f;  // weakened max outward radial tension FF (~5.0 deg)
+constexpr float kTensionKi = 1.10f;        // gentler outward observer rate (m/s^2)/(m*s)
+constexpr float kTensionDecayRate = 4.50f; // fast decay when drifting outward (zero unloaded expansion)
+constexpr float kLqrAccKp = 0.16f;         // weakened smooth LQR position-to-accel gain (s^-2)
+constexpr float kLqrAccKd = 0.20f;         // weakened smooth LQR velocity-damping accel gain (s^-1)
+constexpr float kAccFfMax = 1.00f;         // hard vector clamp on (afx_n, afy_e) (m/s^2, ~5.8 deg max)
+constexpr float kAccSlewMax = 1.50f;       // gentler acceleration slew limit (m/s^3, zero tilt spikes)
+constexpr float kHomeCenterGain = 0.22f;   // Huber-weighted common-mode ground-anchor fusion gain
+constexpr float kHomeHuberDeltaM = 0.15f;  // Huber robust kernel scale on floor-anchor residual (m)
 
 // Nominal unit outward directions from centroid for vertices 0=C, 1=A, 2=B
 constexpr float kNomDirN[3] = { 1.0f, -0.5f, -0.5f };
@@ -216,6 +229,12 @@ struct VrbTriEst {
     float lastOdomN[3] = {0.0f, 0.0f, 0.0f};
     float lastOdomE[3] = {0.0f, 0.0f, 0.0f};
     bool hasLastOdom[3] = {false, false, false};
+    float aRadHat[3] = {0.0f, 0.0f, 0.0f}; // per-vertex auto-adaptive outward radial tension (m/s^2)
+    float lastAccN[3] = {0.0f, 0.0f, 0.0f};
+    float lastAccE[3] = {0.0f, 0.0f, 0.0f};
+    float prevOmega = 0.0f;
+    bool homeLocked = false;
+    float activeSec = 0.0f;
     bool shapeLocked = false;
 };
 
@@ -228,6 +247,9 @@ inline void clearControllerState(VrbTriEst& est) {
         est.lastOdomN[i] = 0.0f;
         est.lastOdomE[i] = 0.0f;
         est.hasLastOdom[i] = false;
+        est.aRadHat[i] = 0.0f;
+        est.lastAccN[i] = 0.0f;
+        est.lastAccE[i] = 0.0f;
         est.lastEdgeCnt[i] = 0U;
         est.hasEdgeCnt[i] = false;
         est.lastEdgeMs[i] = 0U;
@@ -238,6 +260,9 @@ inline void clearControllerState(VrbTriEst& est) {
             est.jumpBuf[i][k] = 0.0f;
         }
     }
+    est.prevOmega = 0.0f;
+    est.homeLocked = false;
+    est.activeSec = 0.0f;
     est.uwb_jump_streak = 0U;
     est.stopTooClose = false;
     est.shapeLocked = false;
@@ -360,7 +385,8 @@ inline void updateTriangleEstimate(VrbTriEst& est,
                                    float L_fallback = 1.00f,
                                    const float* odom_n = nullptr,
                                    const float* odom_e = nullptr,
-                                   const bool* odom_valid = nullptr) {
+                                   const bool* odom_valid = nullptr,
+                                   const bool* home_valid = nullptr) {
     if (!est.initialized) {
         resetTriangleEstimateFromEdges(est,
                                        edge_valid[0] ? edge_m[0] : NAN,
@@ -466,6 +492,11 @@ inline void updateTriangleEstimate(VrbTriEst& est,
         est.lastEdgeMs[e] = now_ms;
     }
 
+    // Home-anchor lock status flag (actual visual floor-lock offset is applied smoothly per-drone to odom)
+    if (home_valid != nullptr) {
+        est.homeLocked = home_valid[0] || home_valid[1] || home_valid[2];
+    }
+
     // Freshness check: all 3 edges must be accepted and fresh within kEdgeMaxAgeMs
     bool allFresh = true;
     bool anyTooClose = false;
@@ -536,8 +567,8 @@ struct VrbNodeOut {
     float vx_n = 0.0f;       // NED velocity North (m/s)
     float vy_e = 0.0f;       // NED velocity East (m/s)
     float vz_d = 0.0f;       // NED velocity Down (m/s, negative = climb)
-    float afx_n = 0.0f;      // Always 0 in velocity-only smooth mode (kept for telemetry ABI)
-    float afy_e = 0.0f;
+    float afx_n = 0.0f;      // Smooth LQR + auto-adaptive radial tension + orbit FF accel North (m/s^2)
+    float afy_e = 0.0f;      // Smooth LQR + auto-adaptive radial tension + orbit FF accel East (m/s^2)
     float afz_d = 0.0f;
     float yaw_rate_rads = 0.0f; // Coordinated rigid-body yaw rate (+CW rad/s)
     float theta_rad = 0.0f;  // Tether half-angle when loaded, otherwise orbit angle (rad)
@@ -566,10 +597,26 @@ inline VrbNodeOut computeNodeCommand(int selfIdx,
                                      float drone_mass_kg,
                                      float dt_s,
                                      const float* yaw_delta_rad = nullptr,
-                                     const bool* yaw_valid = nullptr) {
+                                     const bool* yaw_valid = nullptr,
+                                     float alpha_orbit = 0.0f) {
     VrbNodeOut out{};
     if (selfIdx < 0 || selfIdx > 2) return out;
     const float dt = clampf(dt_s, 0.005f, 0.10f);
+
+    // Soft-entry gain ramp (eliminates entry snap/bounce while keeping anti-collision full strength)
+    est.activeSec = fminf(10.0f, est.activeSec + dt);
+    const float entryScale = clampf(0.25f + 0.75f * (est.activeSec / kEntryRampSec), 0.25f, 1.0f);
+
+    // Compute minimum triangle edge distance for progressive inward barrier
+    float minEdgeM = 9.0f;
+    for (int e = 0; e < 3; ++e) {
+        const float estLen = hypotf(est.pN[kEdgeA[e]] - est.pN[kEdgeB[e]],
+                                    est.pE[kEdgeA[e]] - est.pE[kEdgeB[e]]);
+        if (estLen < minEdgeM) minEdgeM = estLen;
+        if (est.edgeAccepted[e] && isfinite(est.lastAcceptedM[e]) && est.lastAcceptedM[e] < minEdgeM) {
+            minEdgeM = est.lastAcceptedM[e];
+        }
+    }
 
     // 1) Common-plane LiDAR height consensus (target z* + neighbor difference damping)
     const float zSelf = z_valid[selfIdx] && isfinite(z_corr_m[selfIdx]) ? z_corr_m[selfIdx] : target_z_m;
@@ -612,10 +659,10 @@ inline VrbNodeOut computeNodeCommand(int selfIdx,
     // 4) Common ground-centroid lock (pulls fleet smoothly back to g_ref when stick released)
     //    If UWB triangle is invalid/stale, freeze centroid & shape commands to 0 (safe hold).
     const float u0N = est.uwb_tri_valid
-                          ? (vFleetNEff + kCenterKp * (g_ref_n - cN) + kCenterKd * (vFleetNEff - vBarN))
+                          ? (vFleetNEff + (entryScale * kCenterKp) * (g_ref_n - cN) + kCenterKd * (vFleetNEff - vBarN))
                           : 0.0f;
     const float u0E = est.uwb_tri_valid
-                          ? (vFleetEEff + kCenterKp * (g_ref_e - cE) + kCenterKd * (vFleetEEff - vBarE))
+                          ? (vFleetEEff + (entryScale * kCenterKp) * (g_ref_e - cE) + kCenterKd * (vFleetEEff - vBarE))
                           : 0.0f;
 
     // 5) Equal-triangle vertex targets, discrete chord feedforward & anti-chatter shape lock
@@ -628,6 +675,8 @@ inline VrbNodeOut computeNodeCommand(int selfIdx,
 
     float ffN[3] = {0.0f, 0.0f, 0.0f};
     float ffE[3] = {0.0f, 0.0f, 0.0f};
+    float qRotN[3] = {0.0f, 0.0f, 0.0f};
+    float qRotE[3] = {0.0f, 0.0f, 0.0f};
     float posErrN[3] = {0.0f, 0.0f, 0.0f};
     float posErrE[3] = {0.0f, 0.0f, 0.0f};
     float maxPosErr = 0.0f;
@@ -648,6 +697,8 @@ inline VrbNodeOut computeNodeCommand(int selfIdx,
         // CW rotation in NED (+N, +E): rot(n, e, a) = (n*cos(a) - e*sin(a), n*sin(a) + e*cos(a))
         const float qN = d0N * c0 - d0E * s0;
         const float qE = d0N * s0 + d0E * c0;
+        qRotN[i] = qN;
+        qRotE[i] = qE;
         const float qNextN = d1N * c1 - d1E * s1;
         const float qNextE = d1N * s1 + d1E * c1;
 
@@ -688,6 +739,8 @@ inline VrbNodeOut computeNodeCommand(int selfIdx,
 
     float fbN[3] = {0.0f, 0.0f, 0.0f};
     float fbE[3] = {0.0f, 0.0f, 0.0f};
+    float velErrArrN[3] = {0.0f, 0.0f, 0.0f};
+    float velErrArrE[3] = {0.0f, 0.0f, 0.0f};
     float avgFbN = 0.0f, avgFbE = 0.0f;
     for (int i = 0; i < 3; ++i) {
         float velErrN = 0.0f, velErrE = 0.0f;
@@ -695,13 +748,14 @@ inline VrbNodeOut computeNodeCommand(int selfIdx,
             velErrN = ffN[i] - (vx_meas_n[i] - vBarN);
             velErrE = ffE[i] - (vy_meas_e[i] - vBarE);
         }
-        fbN[i] = shapeScale * (kShapeKp * posErrN[i] + kShapeKd * velErrN);
-        fbE[i] = shapeScale * (kShapeKp * posErrE[i] + kShapeKd * velErrE);
+        velErrArrN[i] = velErrN;
+        velErrArrE[i] = velErrE;
+        fbN[i] = shapeScale * ((entryScale * kShapeKp) * posErrN[i] + kShapeKd * velErrN);
+        fbE[i] = shapeScale * ((entryScale * kShapeKp) * posErrE[i] + kShapeKd * velErrE);
     }
 
     // Direct zero-mean UWB pairwise edge separation spring (UWB-primary anti-shrink):
-    // pushes pair apart strongly whenever filtered UWB distance < target_L_m, even if
-    // optical flow carries a steady drift bias (like B#41's 0.15 m/s flow-vs-EKF bias).
+    // Outward push-out stays at FULL 1.0 strength immediately; inward pull-in uses entryScale.
     if (est.initialized && !est.shapeLocked) {
         for (int e = 0; e < 3; ++e) {
             if (!est.edgeAccepted[e]) continue;
@@ -715,7 +769,7 @@ inline VrbNodeOut computeNodeCommand(int selfIdx,
             if (l < 0.15f) continue;
             const float errL = est.lastAcceptedM[e] - target_L_m;
             if ((!est.uwb_tri_valid || est.stopTooClose) && errL >= 0.0f) continue;
-            const float kEdge = (errL < 0.0f) ? kUwbShrinkKp : kUwbDirectKp;
+            const float kEdge = (errL < 0.0f) ? kUwbShrinkKp : (entryScale * kUwbDirectKp);
             const float pushMag = -0.5f * kEdge * errL; // >0 pushes a away from b
             const float uN = dN / l;
             const float uE = dE / l;
@@ -733,15 +787,15 @@ inline VrbNodeOut computeNodeCommand(int selfIdx,
     avgFbN /= 3.0f;
     avgFbE /= 3.0f;
 
-    // 6) Independent inward contraction speed cap + LPF observer feedback ONLY + common proportional caps
-    const float maxInward = (est.stopTooClose || !est.uwb_tri_valid)
-                                ? 0.0f
-                                : fmaxf(kMaxInwardSpeedMs,
-                                        (dLEff < -0.01f ? (fabsf(dLEff) / kSqrt3 + 0.06f) : 0.0f));
+    // 6) Progressive inward barrier (1.03 m -> 0.88 m) + TOTAL-command inward cap + pairwise hard-floor guard
+    float maxInward = 0.0f;
+    if (!est.stopTooClose && est.uwb_tri_valid && minEdgeM > kStopSepM) {
+        const float taper = clampf((minEdgeM - kStopSepM) / (kTaperSepM - kStopSepM), 0.0f, 1.0f);
+        maxInward = kMaxInwardSpeedMs * taper;
+    }
     const float alpha = 1.0f - expf(-dt / kFbSmoothTauS);
     float targetN[3] = {0.0f, 0.0f, 0.0f};
     float targetE[3] = {0.0f, 0.0f, 0.0f};
-    float maxSpd = 0.0f;
     for (int i = 0; i < 3; ++i) {
         float relN = fbN[i] - avgFbN;
         float relE = fbE[i] - avgFbE;
@@ -763,6 +817,45 @@ inline VrbNodeOut computeNodeCommand(int selfIdx,
         est.fbFiltE[i] += alpha * (corrE - est.fbFiltE[i]);
         targetN[i] = ffN[i] + est.fbFiltN[i];
         targetE[i] = ffE[i] + est.fbFiltE[i];
+        // Clamp TOTAL relative radial velocity (ff + fbFilt) so feedforward can NEVER bypass inward cap
+        if (rLen > 0.10f) {
+            const float uN = rN / rLen;
+            const float uE = rE / rLen;
+            const float vRadTot = (targetN[i] - vFleetNEff) * uN + (targetE[i] - vFleetEEff) * uE;
+            if (vRadTot < -maxInward) {
+                targetN[i] -= (vRadTot + maxInward) * uN;
+                targetE[i] -= (vRadTot + maxInward) * uE;
+            }
+        }
+    }
+
+    // Pairwise hard-floor separation guard: strictly forbid closing and push apart whenever any edge <= kStopSepM
+    for (int e = 0; e < 3; ++e) {
+        const int a = kEdgeA[e];
+        const int b = kEdgeB[e];
+        const float dN = est.pN[a] - est.pN[b];
+        const float dE = est.pE[a] - est.pE[b];
+        const float estLen = hypotf(dN, dE);
+        const float dEdge = (est.edgeAccepted[e] && isfinite(est.lastAcceptedM[e]))
+                                ? fminf(est.lastAcceptedM[e], estLen)
+                                : estLen;
+        if (dEdge <= kStopSepM && estLen > 0.05f) {
+            const float uN = dN / estLen;
+            const float uE = dE / estLen;
+            const float vSep = (targetN[a] - targetN[b]) * uN + (targetE[a] - targetE[b]) * uE;
+            const float minSepV = fminf(0.25f, fmaxf(0.05f, 0.80f * (kStopSepM - dEdge)));
+            if (vSep < minSepV) {
+                const float push = 0.5f * (minSepV - vSep);
+                targetN[a] += push * uN;
+                targetE[a] += push * uE;
+                targetN[b] -= push * uN;
+                targetE[b] -= push * uE;
+            }
+        }
+    }
+
+    float maxSpd = 0.0f;
+    for (int i = 0; i < 3; ++i) {
         const float spd = hypotf(targetN[i], targetE[i]);
         if (spd > maxSpd) maxSpd = spd;
     }
@@ -784,9 +877,115 @@ inline VrbNodeOut computeNodeCommand(int selfIdx,
         est.lastCmdE[i] += dE[i] * slewScale;
     }
 
-    // 7) Slung-load metadata (no raw accel spikes injected into velocity-only mode)
+    // 7) Log-calibrated LQR + auto-adaptive radial tension observer + orbit centripetal/tangential FF
+    const float alphaEff = motionAllowed
+                               ? ((fabsf(alpha_orbit) > 1e-5f) ? alpha_orbit : ((omegaEff - est.prevOmega) / dt))
+                               : 0.0f;
+    est.prevOmega = omegaEff;
+
+    const bool hasSlungGeom = slung_load_en && payload_mass_kg > 0.01f &&
+                              tether_len_m > 0.30f && drone_mass_kg > 0.10f;
+    float aGeom = 0.0f;
+    if (hasSlungGeom) {
+        const float sinT = clampf(RNow / tether_len_m, 0.0f, kSinThetaMax);
+        const float tanT = sinT / sqrtf(fmaxf(0.05f, 1.0f - sinT * sinT));
+        aGeom = clampf((payload_mass_kg / (3.0f * drone_mass_kg)) * kGravity * tanT, 0.0f, kTensionFfMaxMs2);
+    }
+
+    float maxInwardAcc = 0.0f;
+    if (!est.stopTooClose && est.uwb_tri_valid && minEdgeM > kStopSepM) {
+        const float taperA = clampf((minEdgeM - kStopSepM) / (kTaperSepM - kStopSepM), 0.0f, 1.0f);
+        maxInwardAcc = 0.60f * taperA;
+    }
+
+    const float maxAccStep = kAccSlewMax * dt;
+    for (int i = 0; i < 3; ++i) {
+        float uOutN = kNomDirN[i] * c0 - kNomDirE[i] * s0;
+        float uOutE = kNomDirN[i] * s0 + kNomDirE[i] * c0;
+        const float rN = est.pN[i] - cN;
+        const float rE = est.pE[i] - cE;
+        const float rLen = hypotf(rN, rE);
+        if (rLen > 0.10f) {
+            uOutN = rN / rLen;
+            uOutE = rE / rLen;
+        }
+        const float eRad = posErrN[i] * uOutN + posErrE[i] * uOutE; // >0 means pulled inward by tether
+
+        // Auto-adaptive outward radial tension estimate (strictly >=0, fast decay when unloaded!)
+        if (hasSlungGeom) {
+            const float blend = 1.0f - expf(-dt / 1.0f);
+            est.aRadHat[i] += blend * (aGeom - est.aRadHat[i]);
+            if (est.uwb_tri_valid && eRad > 0.025f) {
+                est.aRadHat[i] += 0.5f * kTensionKi * (eRad - 0.025f) * dt;
+            } else if (est.uwb_tri_valid && eRad < -0.025f) {
+                est.aRadHat[i] -= 0.5f * kTensionDecayRate * (-eRad - 0.025f) * dt;
+            }
+        } else {
+            if (est.uwb_tri_valid && zSelf >= 0.45f) {
+                if (eRad > 0.025f) {
+                    est.aRadHat[i] += kTensionKi * (eRad - 0.025f) * dt;
+                } else if (eRad < -0.020f) {
+                    est.aRadHat[i] -= kTensionDecayRate * (-eRad - 0.020f) * dt;
+                } else if (eRad < 0.005f) {
+                    est.aRadHat[i] *= expf(-dt / 4.0f);
+                }
+            } else if (zSelf < 0.35f || !est.uwb_tri_valid) {
+                est.aRadHat[i] *= expf(-dt / 0.50f);
+            }
+        }
+        est.aRadHat[i] = clampf(est.aRadHat[i], 0.0f, kTensionFfMaxMs2);
+
+        // Orbit centripetal (-omega^2 * q) + tangential (alpha * [-qE, +qN]) acceleration FF
+        const float aOrbN = motionAllowed ? (-omegaEff * omegaEff * qRotN[i] - alphaEff * qRotE[i]) : 0.0f;
+        const float aOrbE = motionAllowed ? (-omegaEff * omegaEff * qRotE[i] + alphaEff * qRotN[i]) : 0.0f;
+
+        // Smooth LQR centroid + shape position/velocity damping accel (zero accel spike on invalid tri)
+        const float aLqrN = est.uwb_tri_valid
+                                ? (entryScale * kLqrAccKp * ((g_ref_n - cN) + shapeScale * posErrN[i]) +
+                                   kLqrAccKd * ((vFleetNEff - vBarN) + shapeScale * velErrArrN[i]))
+                                : 0.0f;
+        const float aLqrE = est.uwb_tri_valid
+                                ? (entryScale * kLqrAccKp * ((g_ref_e - cE) + shapeScale * posErrE[i]) +
+                                   kLqrAccKd * ((vFleetEEff - vBarE) + shapeScale * velErrArrE[i]))
+                                : 0.0f;
+
+        float aRawN = aOrbN + est.aRadHat[i] * uOutN + aLqrN;
+        float aRawE = aOrbE + est.aRadHat[i] * uOutE + aLqrE;
+
+        // Hard >0.80 m inward-acceleration barrier + outward push inside kStopSepM
+        const float aRadTot = aRawN * uOutN + aRawE * uOutE;
+        if (aRadTot < -maxInwardAcc) {
+            aRawN -= (aRadTot + maxInwardAcc) * uOutN;
+            aRawE -= (aRadTot + maxInwardAcc) * uOutE;
+        }
+        if (minEdgeM <= kStopSepM) {
+            const float aPush = fminf(0.80f, 3.0f * (kStopSepM - minEdgeM));
+            aRawN += aPush * uOutN;
+            aRawE += aPush * uOutE;
+        }
+
+        const float aMag = hypotf(aRawN, aRawE);
+        if (aMag > kAccFfMax && aMag > 1e-6f) {
+            const float s = kAccFfMax / aMag;
+            aRawN *= s;
+            aRawE *= s;
+        }
+        const float dAN = aRawN - est.lastAccN[i];
+        const float dAE = aRawE - est.lastAccE[i];
+        const float dAMag = hypotf(dAN, dAE);
+        if (dAMag > maxAccStep && dAMag > 1e-6f) {
+            const float s = maxAccStep / dAMag;
+            est.lastAccN[i] += dAN * s;
+            est.lastAccE[i] += dAE * s;
+        } else {
+            est.lastAccN[i] = aRawN;
+            est.lastAccE[i] = aRawE;
+        }
+    }
+
+    // Slung-load metadata
     out.theta_rad = theta_orbit;
-    if (slung_load_en && payload_mass_kg > 0.01f && tether_len_m > 0.30f && drone_mass_kg > 0.10f) {
+    if (hasSlungGeom) {
         const float sinT = clampf(RNow / tether_len_m, 0.0f, kSinThetaMax);
         out.theta_rad = asinf(sinT);
         out.hover_fz_n = (payload_mass_kg * kGravity) / 3.0f;
@@ -794,8 +993,8 @@ inline VrbNodeOut computeNodeCommand(int selfIdx,
 
     out.vx_n = est.lastCmdN[selfIdx];
     out.vy_e = est.lastCmdE[selfIdx];
-    out.afx_n = 0.0f;
-    out.afy_e = 0.0f;
+    out.afx_n = est.lastAccN[selfIdx];
+    out.afy_e = est.lastAccE[selfIdx];
     out.afz_d = 0.0f;
 
     if (!motionAllowed) {

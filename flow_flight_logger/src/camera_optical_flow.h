@@ -75,6 +75,12 @@ public:
     CameraFlowResult matchAnchor();
     CameraFlowResult matchAnchorWithPrior(float pred_dx_work, float pred_dy_work, float pred_rot_rad);
 
+    // Non-overwritten ground-absolute home anchor (independent from hopping yaw anchor_)
+    void setHomeAnchor();
+    void clearHomeAnchor();
+    bool hasHomeAnchor() const { return have_home_anchor_; }
+    CameraFlowResult matchHomeAnchorWithPrior(float pred_dx_work, float pred_dy_work, float pred_rot_rad);
+
     uint16_t workWidth() const { return work_width_; }
     uint16_t workHeight() const { return work_height_; }
     static const char *profileName(FlowProfile profile);
@@ -113,7 +119,9 @@ private:
     uint8_t *previous_{};
     uint8_t *current_{};
     uint8_t *anchor_{};
+    uint8_t *home_anchor_{};
     bool have_previous_{};
     bool have_anchor_{};
+    bool have_home_anchor_{};
     FlowProfile profile_{FlowProfile::Balanced};
 };

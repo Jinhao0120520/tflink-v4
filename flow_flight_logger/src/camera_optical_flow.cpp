@@ -198,9 +198,11 @@ bool CameraOpticalFlow::begin(uint16_t source_width, uint16_t source_height,
     free(previous_);
     free(current_);
     free(anchor_);
+    free(home_anchor_);
     previous_ = nullptr;
     current_ = nullptr;
     anchor_ = nullptr;
+    home_anchor_ = nullptr;
     source_width_ = source_width;
     source_height_ = source_height;
     work_width_ = kWorkWidth;
@@ -212,13 +214,16 @@ bool CameraOpticalFlow::begin(uint16_t source_width, uint16_t source_height,
     previous_ = allocateInternal(bytes);
     current_ = allocateInternal(bytes);
     anchor_ = allocateInternal(bytes);
-    if (previous_ == nullptr || current_ == nullptr || anchor_ == nullptr) {
+    home_anchor_ = allocateInternal(bytes);
+    if (previous_ == nullptr || current_ == nullptr || anchor_ == nullptr || home_anchor_ == nullptr) {
         free(previous_);
         free(current_);
         free(anchor_);
+        free(home_anchor_);
         previous_ = nullptr;
         current_ = nullptr;
         anchor_ = nullptr;
+        home_anchor_ = nullptr;
         return false;
     }
     profile_ = profile;
@@ -238,6 +243,7 @@ void CameraOpticalFlow::nextScale() {
 void CameraOpticalFlow::configureSampling() {
     have_previous_ = false;
     have_anchor_ = false;
+    have_home_anchor_ = false;
     prepared_abs_diff_sum_ = 0;
     prepared_mean_luma_ = 0.0f;
     prepared_luma_std_ = 0.0f;
@@ -256,6 +262,7 @@ void CameraOpticalFlow::configureSampling() {
 void CameraOpticalFlow::reset() {
     have_previous_ = false;
     have_anchor_ = false;
+    have_home_anchor_ = false;
 }
 
 void CameraOpticalFlow::setAnchor() {
@@ -279,6 +286,25 @@ CameraFlowResult CameraOpticalFlow::matchAnchorWithPrior(float pred_dx_work,
         return CameraFlowResult{};
     }
     return matchPair(anchor_, previous_, 0, true, pred_dx_work, pred_dy_work, pred_rot_rad);
+}
+
+void CameraOpticalFlow::setHomeAnchor() {
+    if (home_anchor_ == nullptr || previous_ == nullptr || !have_previous_) return;
+    memcpy(home_anchor_, previous_, static_cast<size_t>(work_width_) * work_height_);
+    have_home_anchor_ = true;
+}
+
+void CameraOpticalFlow::clearHomeAnchor() {
+    have_home_anchor_ = false;
+}
+
+CameraFlowResult CameraOpticalFlow::matchHomeAnchorWithPrior(float pred_dx_work,
+                                                             float pred_dy_work,
+                                                             float pred_rot_rad) {
+    if (!have_home_anchor_ || home_anchor_ == nullptr || previous_ == nullptr || !have_previous_) {
+        return CameraFlowResult{};
+    }
+    return matchPair(home_anchor_, previous_, 0, true, pred_dx_work, pred_dy_work, pred_rot_rad);
 }
 
 void CameraOpticalFlow::setProfile(FlowProfile profile) {
